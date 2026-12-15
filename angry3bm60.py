@@ -1638,10 +1638,31 @@ def main():
             return mx, my
         return mx * W / WIN_W, my * H / WIN_H
     clock = pygame.time.Clock()
-    font = pygame.font.SysFont("microsoftyahei, simhei", 18)
-    small = pygame.font.SysFont("microsoftyahei, simhei", 14)
-    mid = pygame.font.SysFont("microsoftyahei, simhei", 22, bold=True)
-    big = pygame.font.SysFont("microsoftyahei, simhei", 50, bold=True)
+    # 字体: 直接加载随包分发的 font/ 字体文件, 不走 SysFont —— SysFont 首次调用会扫注册表
+    # 全部字体, 个别机器注册表里某条字体值是整数(REG_DWORD), pygame 拿它当路径
+    # splitext 就崩(打包 exe 后尤其常见); 字体文件放包里则彻底不碰注册表, 换机器也不缺字体
+    def load_font(size, bold=False):
+        names = ("msyhbd.ttc",) if bold else ("msyh.ttc",)
+        for name in names:
+            path = os.path.join(BASE, "font", name)
+            if os.path.isfile(path):
+                try:
+                    return pygame.font.Font(path, size)
+                except pygame.error:
+                    continue
+        for name in ("msyh.ttc", "msyhbd.ttc" if bold else "msyh.ttf",
+                     "simhei.ttf", "simsun.ttc", "arial.ttf"):   # 兜底: 系统字体
+            path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
+            if os.path.isfile(path):
+                try:
+                    return pygame.font.Font(path, size)
+                except pygame.error:
+                    continue
+        return pygame.font.Font(None, size)   # 最后兜底: pygame 内置字体
+    font = load_font(18)
+    small = load_font(14)
+    mid = load_font(22, bold=True)
+    big = load_font(50, bold=True)
 
     BVVD_IMG = pygame.image.load(os.path.join(PIC, "bvvd.png")).convert_alpha()
 

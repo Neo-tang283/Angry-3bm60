@@ -22,7 +22,7 @@ pip install -r requirements.txt
 python angry3bm60.py
 ```
 
-数据文件(两个 CSV、`pic/`、`sound/`)与脚本同目录即可;`levels.json` 没有会自动生成默认关卡。字体用系统微软雅黑/黑体(Windows 自带)。BGM/音效文件缺失会自动跳过,不影响游戏。
+数据文件(两个 CSV、`pic/`、`sound/`、`font/`)与脚本同目录即可;`levels.json` 没有会自动生成默认关卡。字体随包放在 `font/`(微软雅黑常规/粗体),缺失时自动回退到系统字体。BGM/音效文件缺失会自动跳过,不影响游戏。
 
 ## 游玩操作
 
