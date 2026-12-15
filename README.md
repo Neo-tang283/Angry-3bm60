@@ -71,7 +71,7 @@ python angry3bm60.py
 
 文件名就是播放顺序,想让哪首先放就把 `bgm-` 后面那段按字母排前面(如 `bgm-01a.mp3`、`bgm-02b.mp3`)。损坏/读不了的文件会被自动跳过,不会卡住队列。
 
-**音效**:`sound/soundeffect/` 里的文件按**文件名(不含扩展名)**对应事件,同规则支持 mp3/wav/ogg:`launch`=发射、`导弹飞行`=导弹推进器声、`boom`=爆炸、`penetrate`=击穿、`nonpen`=未穿/跳弹、`bvvdboom`=BVVD 阵亡。换掉同名文件即换音效。
+**音效**:`sound/soundeffect/` 里的文件按**文件名(不含扩展名)**对应事件,同规则支持 mp3/wav/ogg:`launch`=发射、`boom`=爆炸、`penetrate`=击穿、`nonpen`=未穿/跳弹、`bvvdboom`=BVVD 阵亡。换掉同名文件即换音效。
 
 ## 弹种是什么、怎么打
 
