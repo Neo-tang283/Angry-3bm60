@@ -394,8 +394,12 @@ class Plate:
         # 表里其他装甲=-1(无限), 爆反=1(剩一次); consume_hit扣到0即炸飞
         self.hits = self.ar["hits"]
         self.alive = True
-        self.ghost = 0                  # 被爆炸炸毁后的视觉残留帧数: 判定当帧即死
-                                        # (物理/后续股即时生效), 扇形画完才从画面消失
+        self.vy = 0.0                   # 装甲板竖直速度(px/帧)
+        self.frame_dy = 0.0             # 本帧实际位移, 供附着物/调试使用
+        self.frame_ay = 0.0             # 本帧速度变化, 供接触物计算相对加速度
+        self.ghost = 0                  # 兼容其他即时毁坏效果的旧视觉残留计时
+        self.visual_events = []         # [(jet动画对象, 到达比例)]: 射流前沿到达时才隐藏钢板
+        self.fixed_overlap = set()      # 关卡初始就重叠的普通装甲: 视为固定连接, 不互相挤开
         self.host = None                        # 吸附型装甲宿主(Plate/Pig), None=自由
         self.hoff = None                        # 相对宿主中心的偏移(px)
 
@@ -443,7 +447,24 @@ class Plate:
 
     def draw(self, s, font, hover=False):
         if not self.alive:
-            if self.ghost > 0:          # 被炸毁的视觉残留: 还画本体(不画高亮/标注)
+            if self.visual_events:
+                # 预测本帧射流动画的帧数。下方 jets 绘制段随后会执行同一次 +1，
+                # 因此钢板消失与扇形前沿在同一帧生效。
+                reached = False
+                for jet, arrival in self.visual_events:
+                    jet_t = jet[6] + 1
+                    if jet_t <= 0:       # 串联后股尚未开始播放
+                        continue
+                    grow = min(1.0, jet_t / max(1, JET_GROW))
+                    front = 0.35 + 0.65 * grow   # 与下方扇形绘制使用完全相同的扩展公式
+                    if front >= arrival:
+                        reached = True
+                        break
+                if reached:
+                    self.visual_events.clear()
+                    return
+                # 射流前沿还没到: 暂时保留钢板画面
+            elif self.ghost > 0:         # 兼容非扇形旧效果
                 self.ghost -= 1
             else:
                 return
@@ -497,151 +518,231 @@ class Pig:
         # (旧r*3导致视觉半径25>碰撞圆18, 看着打中却判偏心跳弹)
         self.icon = pygame.transform.smoothscale(BVVD_IMG, (int(r * 2.2),) * 2)
 
-    def contact(self, plates):
-        """脚下接触的支撑面(用户口径: 只要下面有任何物体接触支撑就不坠落)。
-        BVVD圆与板体矩形(长轴线段±半厚)接触即算, 板中间也能站 — 不再只认
-        上端点。返回(支撑面y, 支撑板)最高一个, 落地=GROUND; 无=None。
-        吸附型装甲(爆反, snap=1)不参与力的作用: 不算支撑也不推挤。"""
-        bottom = self.y + self.r
-        best_y, best_pl = None, None
+    def _contact_normal(self, pl, cxp, cyp, dx, dy, dist):
+        """取得从装甲接触点指向BVVD圆心的单位法线。
+        法线y<0代表装甲位于BVVD下方, 是可以承托BVVD的朝上表面。
+        圆心恰在线段上时, 用板法线作为稳定兜底, 避免除零和随机翻面。
+        """
+        if dist > 1e-6:
+            return dx / dist, dy / dist
+        a = math.radians(pl.ang)
+        nx, ny = -math.sin(a), math.cos(a)
+        # 统一优先选朝上的那一侧。
+        if ny > 0:
+            nx, ny = -nx, -ny
+        # 竖直板的法线没有上下分量, 按BVVD所在侧决定推开方向。
+        if abs(ny) < 0.08:
+            nx, ny = (-1.0, 0.0) if self.x < pl.cx else (1.0, 0.0)
+        return nx, ny
+
+    def _find_support(self, plates, tolerance=1.0):
+        """寻找真正位于圆心下方的支撑面。
+        不用dy符号猜支撑方向, 直接检查接触法线是否朝上; 竖直板只产生侧向碰撞。
+        返回(pl,cx,cy,nx,ny,dist,min_dist), 没有支撑则返回None。
+        """
+        best = None
         for pl in plates:
-            if not pl.alive:
+            if not pl.alive or pl.ar.get("snap") or pl.host is self:
                 continue
-            if pl.host is self:            # 自己头上吸附的爆反: 不算自己的支撑面
-                continue                    # (否则站在自己挂的爆反上无限爬升)
-            if pl.ar.get("snap"):
-                continue                    # 吸附型装甲不与任何物体有力的作用
             cxp, cyp = pl.closest(self.x, self.y)
             dx, dy = self.x - cxp, self.y - cyp
             dist = math.hypot(dx, dy)
-            min_d = self.r + pl.w / 2
-            if dist <= min_d + 2.0:
-                # 支撑=接触点在圆心"下方"(y更大, 屏幕向下): 支撑力只能往上推,
-                # 板侧面/头顶贴着(dy≤0)不算托, 杜绝竖直板把BVVD"吸"在半空乱跳。
-                # 接触点在圆心稍下(0<dy≤半厚余量)也认托(斜板贴合); 支撑面y=
-                # 接触点沿法向退半厚(板表面按实体厚度承托)
-                if dy > -2.0 and (best_y is None or cyp - pl.w / 2 < best_y):
-                    best_y, best_pl = cyp - pl.w / 2, pl
-        if bottom >= GROUND - 3:
-            if best_y is None or GROUND < best_y:
-                best_y, best_pl = GROUND, None
-        return (best_y, best_pl)
+            min_dist = self.r + pl.w / 2
+            if dist > min_dist + tolerance:
+                continue
+            nx, ny = self._contact_normal(pl, cxp, cyp, dx, dy, dist)
+            if ny >= -0.08:                 # 法线不朝上: 不是支撑面
+                continue
+            item = (pl, cxp, cyp, nx, ny, dist, min_dist)
+            if best is None or ny < best[4]:
+                best = item                 # 选择承托方向最明确的一面
+        return best
+
+    def contact(self, plates):
+        """兼容旧接口: 返回BVVD圆心应处的y坐标和支撑板。
+        斜板按接触法线计算, 不再把板厚简单地从y坐标中扣除。
+        """
+        support = self._find_support(plates, tolerance=2.0)
+        if support is not None:
+            pl, cxp, cyp, nx, ny, dist, min_dist = support
+            return cyp + ny * min_dist, pl
+        if self.y + self.r >= GROUND - 2.0:
+            return GROUND - self.r, None
+        return None, None
 
     def support(self, plates):
-        """兼容旧调用: 只返回支撑面y(无则None)。"""
+        """兼容旧调用: 只返回支撑时BVVD圆心的y坐标。"""
         return self.contact(plates)[0]
 
     def contact_forces(self, plates):
-        """受力分析(用户口径): 只取圆心"下半圆"(下方180°)的接触点算支撑 —
-        支撑力只能从下面来, 头顶/侧面的接触不产生向上的力(根治被挤上板)。
-        返回(合力ax, ay, 支撑板列表): 合力=重力+各支撑法向力+摩擦力。
-        摩擦: 库仑模型, |f|≤μ·N 且与相对滑动趋势反向; μ=FRICTION_MU(手感系数),
-        tan(坡角)≤μ 的斜坡上切向被静摩擦完全抵消 → 不需要额外的角度特判。"""
-        gx, gy = 0.0, PIG_G                  # 重力(向下)
-        contacts = []                        # (板, 接触点, 法向单位向量[朝圆心])
-        for pl in plates:
-            if not pl.alive or pl.host is self:
-                continue                     # 自己头上吸附的爆反不算支撑
-            if pl.ar.get("snap"):
-                continue                     # 吸附型装甲(爆反)不与任何物体有力的作用
-            cxp, cyp = pl.closest(self.x, self.y)
-            dx, dy = self.x - cxp, self.y - cyp
-            dist = math.hypot(dx, dy)
-            min_d = self.r + pl.w / 2
-            if dist <= min_d + 2.0 and dy > -2.0:   # 接触点在下半圆(圆心下方)
-                n = (dx / dist, dy / dist) if dist > 1e-6 else (0.0, -1.0)
-                contacts.append((pl, (cxp, cyp), n))
-        on_ground = self.y + self.r >= GROUND - 3
-        if not contacts and not on_ground:
-            return (0.0, PIG_G, [])          # 空中: 纯重力自由坠落
-        if not contacts:                     # 只站地面: 水平地面全支撑
-            return (0.0, 0.0, [None])
-        # 合成支撑: 取最"正上"的支撑面为主支撑(法向朝上分量最大), 其余只算碰撞挤开
-        main = max(contacts, key=lambda c: c[2][1])
-        nmx, nmy = main[2]                   # n̂=接触点→圆心(背离表面方向)
-        # 主支撑法向力N = 重力压进表面的分量(重力·(-n̂)), 不为负
-        N = max(0.0, -(gx * nmx + gy * nmy))
-        # 切向单位向量t̂(沿板面); ft=重力切向驱动分量(下坡方向为正)
-        tx, ty = -nmy, nmx
-        ft = gx * tx + gy * ty
-        fric = max(-N * FRICTION_MU, min(N * FRICTION_MU, ft))   # 摩擦≤μN且反向
-        # 合力 = 重力 + 支撑力(N·n̂) + 摩擦(-fric·t̂): 法向相消, 切向剩净驱动
-        ax = gx + N * nmx - fric * tx
-        ay = gy + N * nmy - fric * ty
-        return (ax, ay, [main[0]])
+        """接触力估算(诊断/兼容接口): 重力沿法线由支撑力抵消,
+        摩擦方向优先反对实际切向速度; 静止时才用静摩擦抵消重力切向分量。
+        """
+        support = self._find_support(plates, tolerance=1.0)
+        if support is None:
+            if self.y + self.r >= GROUND - 1.0:
+                return (0.0, 0.0, [None])
+            return (0.0, PIG_G, [])
+
+        pl, cxp, cyp, nx, ny, dist, min_dist = support
+        # 支撑板只作竖直运动, 扣除板本身的竖直加速度后再算相对重力。
+        g_eff = PIG_G - getattr(pl, "frame_ay", 0.0)
+        N = max(0.0, -g_eff * ny)
+        tx, ty = -ny, nx
+        vt = self.vx * tx + (self.vy - getattr(pl, "vy", 0.0)) * ty
+        gt = g_eff * ty
+        fmax = FRICTION_MU * N
+        if abs(vt) < 0.05 and abs(gt) <= fmax:
+            ft = -gt
+        else:
+            direction = vt if abs(vt) >= 0.05 else gt
+            ft = -math.copysign(fmax, direction) if abs(direction) > 1e-9 else 0.0
+        ax = N * nx + ft * tx
+        ay = PIG_G + N * ny + ft * ty
+        return (ax, ay, [pl])
+
+    def _head_crushed(self, pl):
+        """普通装甲压到BVVD头顶弧即死亡。
+        头顶区域取圆周上方120°(约1/3圆); 吸附装甲在调用前已排除。
+        采用装甲真实旋转矩形的最近点, 不用中心线近似。
+        """
+        qx, qy = _plate_rect_closest(pl, self.x, self.y)
+        dx, dy = qx - self.x, qy - self.y  # BVVD圆心→装甲实际接触点
+        dist = math.hypot(dx, dy)
+        if dist > self.r + 0.75:
+            return False
+        if dist <= 1e-7:
+            return True              # 极端深度重叠: 视为头部受压
+        # 上方120°弧: 接触方向与正上方夹角≤60°, 即 dy/dist ≤ -0.5。
+        return dy / dist <= -0.5
 
     def physics(self, plates, floats, pigs=None):
-        """BVVD物理(用户口径, 受力方程解算): contact_forces解出合力驱动运动。
-        有支撑 → 贴面+切向运动(摩擦已解算, 无需角度特判); 无支撑 → 自由坠落
-        +推挤。砸死判定(废除落差制): 撞击速度超过 CRUSH_SPD 即砸死。"""
+        """BVVD简化刚体碰撞:
+        1) 自由状态先积分重力; 接触时用法线投影消除穿透和向内速度;
+        2) 只有朝上的接触法线才算支撑, 侧面只推开不托举;
+        3) 沿支撑面计算切向速度, 摩擦反向于实际滑动方向;
+        4) 砸死按相对接触法线速度判定, 避免把侧擦误判为落砸。
+        """
         if not self.alive:
             return
-        ax, ay, _sup = self.contact_forces(plates)
-        if ay <= 1e-9 and _sup:
-            # 法向被支撑力抵消: 贴住支撑面, 切向合力驱动滑动
-            sup_y, sup_pl = self.contact(plates)
-            if self.vy > CRUSH_SPD:
-                self.alive = False
-                floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
-            if sup_y is not None:
-                self.y = sup_y - self.r
-            self.vy = 0.0
-            self.vx += ax
-            self.x += self.vx
-            if sup_pl is not None and abs(self.vx) > 0.01:
-                cxp, cyp = sup_pl.closest(self.x, self.y)
-                if self.y + self.r > cyp + 2:
-                    self.y = cyp - self.r
-            return
-        # ---- 自由坠落(空中/擦边): 合力(=重力)+推挤 ----
-        self.vy += ay
-        self.y += self.vy
-        # 空中保留水平滑速(离开板缘后惯性继续), 空气阻力缓降
-        self.vx = self.vx * 0.98 + ax
+
+        # ---- 自由运动 ----
+        self.vy += PIG_G
         self.x += self.vx
-        # ---- 与装甲板碰撞: 圆心到板长轴距离 < r+半厚 → 推到板外 ----
-        for pl in plates:
-            if not pl.alive or pl.ar.get("snap"):
-                continue        # 吸附型装甲(爆反)不推挤BVVD(无力的作用)
-            cxp, cyp = pl.closest(self.x, self.y)
-            dx, dy = self.x - cxp, self.y - cyp
-            dist = math.hypot(dx, dy)
-            min_d = self.r + pl.w / 2
-            if dist < min_d and dist > 0.01:
-                if self.vy > CRUSH_SPD:
+        self.y += self.vy
+
+        # ---- BVVD与装甲板碰撞: 多轮位置修正, 减少多个接触面间的残余穿透 ----
+        support = None
+        for _pass in range(3):
+            for pl in plates:
+                if not pl.alive or pl.ar.get("snap") or pl.host is self:
+                    continue
+                # 普通装甲压到头顶上方约1/3圆弧, BVVD直接死亡。
+                # snap=1的爆反在上面的过滤条件中排除, 不会触发压头死亡。
+                if self._head_crushed(pl):
+                    self.alive = False
+                    floats.append(["压死!", self.x, self.y - 30, 60, C_RED])
+                    return
+                cxp, cyp = pl.closest(self.x, self.y)
+                dx, dy = self.x - cxp, self.y - cyp
+                dist = math.hypot(dx, dy)
+                min_dist = self.r + pl.w / 2
+                if dist >= min_dist:
+                    continue
+                nx, ny = self._contact_normal(pl, cxp, cyp, dx, dy, dist)
+                rel_vx = self.vx
+                rel_vy = self.vy - getattr(pl, "vy", 0.0)
+                vn = rel_vx * nx + rel_vy * ny
+                impact = max(0.0, -vn)
+                if ny < -0.08 and impact > CRUSH_SPD:
                     self.alive = False
                     floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
                     return
-                push = (min_d - dist) / dist
-                self.x += dx * push
-                self.y += dy * push
-                if dy < 0:            # 从上方顶开: 消除下落速度
-                    self.vy = min(self.vy, 0.0)
-            elif dist <= 0.01:        # 圆心恰在板内: 沿法线弹出
-                self.y -= min_d
-        if not self.alive:
-            return
-        # ---- BVVD互砸: 相对下落速度超过阈值 → 双双(或被砸方)砸死 ----
+
+                # 沿接触法线推出, 不再只修改y坐标。
+                push = min_dist - dist + 0.001
+                self.x += nx * push
+                self.y += ny * push
+                # 只消除朝向装甲内部的法向速度, 保留切向速度。
+                if vn < 0.0:
+                    self.vx -= vn * nx
+                    self.vy -= vn * ny
+
+        # ---- 选择朝上支撑面, 并精确贴合斜面 ----
+        support = self._find_support(plates, tolerance=0.75)
+        if support is not None:
+            pl, cxp, cyp, nx, ny, dist, min_dist = support
+            # 贴到圆心-接触点距离恰好等于圆半径+板半厚, 消除逐帧小幅陷入。
+            self.x = cxp + nx * min_dist
+            self.y = cyp + ny * min_dist
+
+            tx, ty = -ny, nx
+            pvx, pvy = 0.0, getattr(pl, "vy", 0.0)
+            vt = self.vx * tx + (self.vy - pvy) * ty
+            g_eff = PIG_G - getattr(pl, "frame_ay", 0.0)
+            gt = g_eff * ty
+            normal_load = max(0.0, -g_eff * ny)
+            friction_limit = FRICTION_MU * normal_load
+
+            if abs(vt) < 0.05 and abs(gt) <= friction_limit:
+                vt = 0.0                   # 静摩擦足以抵消重力沿斜面分量
+            else:
+                # 动摩擦反对实际滑动方向; 尚未形成速度时才反对重力驱动方向。
+                direction = vt if abs(vt) >= 0.05 else gt
+                if abs(direction) > 1e-9:
+                    delta = min(abs(vt), friction_limit)
+                    vt -= math.copysign(delta, direction)
+
+            self.vx = pvx + tx * vt
+            self.vy = pvy + ty * vt
+        else:
+            # 空中阻力只作用于水平速度, 保留原有手感。
+            self.vx *= 0.98
+
+        # ---- 地面碰撞 ----
+        if self.y + self.r > GROUND:
+            impact = max(0.0, self.vy)
+            if impact > CRUSH_SPD:
+                self.alive = False
+                floats.append(["砸死!", self.x, GROUND - 30, 60, C_RED])
+                return
+            self.y = GROUND - self.r
+            self.vy = 0.0
+            # 地面摩擦: 减速而非每帧强行归零。
+            self.vx *= 0.85
+            if abs(self.vx) < 0.05:
+                self.vx = 0.0
+
+        # ---- BVVD互砸: 保留原有相对下落速度杀伤, 普通碰撞则对称分离 ----
         if pigs:
             for q in pigs:
                 if q is self or not q.alive:
                     continue
-                if math.hypot(self.x - q.x, self.y - q.y) < self.r + q.r:
-                    rel = abs(self.vy - q.vy)
-                    if rel > CRUSH_SPD:
-                        # 快的一方砸死慢的一方, 自己若也在砸也死
-                        self.alive = False
-                        q.alive = False
-                        floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
+                dx, dy = self.x - q.x, self.y - q.y
+                dist = math.hypot(dx, dy)
+                min_dist = self.r + q.r
+                if dist >= min_dist:
+                    continue
+                rel_vertical = abs(self.vy - q.vy)
+                if rel_vertical > CRUSH_SPD:
+                    self.alive = False
+                    q.alive = False
+                    floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
                     break
-        if not self.alive:
-            return
-        if self.y + self.r > GROUND:   # 兜底落地
-            self.y = GROUND - self.r
-            if self.vy > CRUSH_SPD:
-                self.alive = False
-                floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
-            self.vy = 0.0
+                nx, ny = (dx / dist, dy / dist) if dist > 1e-6 else (1.0, 0.0)
+                push = (min_dist - dist) / 2.0 + 0.001
+                self.x += nx * push
+                self.y += ny * push
+                q.x -= nx * push
+                q.y -= ny * push
+                rel_n = (self.vx - q.vx) * nx + (self.vy - q.vy) * ny
+                if rel_n < 0.0:
+                    impulse = -rel_n / 2.0
+                    self.vx += impulse * nx
+                    self.vy += impulse * ny
+                    q.vx -= impulse * nx
+                    q.vy -= impulse * ny
+                break
 
     def draw(self, s):
         if self.alive:
@@ -795,6 +896,17 @@ def spawn_level(level, sprites):
     plates = [Plate(p["cx"] + RES_X, p["cy"] + RES_Y, p["ln"], p["t"],
                     p.get("ang", 0), p.get("arn", "轧压均质"), p.get("eq"))
               for p in level["plates"]]
+    # 关卡设计时已经相互重叠的普通装甲视为固定连接(焊接/叠合结构)。
+    # 这些关系在运行期间保持, 由 plates_fall 作为整体坠落, 不互相挤开。
+    for i, pl in enumerate(plates):
+        if pl.ar.get("snap"):
+            continue
+        for other in plates[i + 1:]:
+            if other.ar.get("snap"):
+                continue
+            if _plates_overlap(pl, other):
+                pl.fixed_overlap.add(other)
+                other.fixed_overlap.add(pl)
     pigs = []
     for q in level["pigs"]:
         pigs.append(Pig(q["x"] + RES_X, q["r"],
@@ -947,12 +1059,12 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
                                   or sh.x < -80 or sh.x > W + 80):
             sh.state = "done"
 
-    # ---- BVVD 坠落物理(含互砸判定) ----
+    # ---- 装甲板先更新: BVVD随后读取的是本帧最新的板位姿/速度 ----
+    plates_fall(g["plates"])
+
+    # ---- BVVD坠落物理(含互砸判定) ----
     for p in g["pigs"]:
         p.physics(g["plates"], g["floats"], g["pigs"])
-
-    # ---- 装甲板坠落物理: 无支撑(下方无别的板/地面)的板也往下掉 ----
-    plates_fall(g["plates"])
 
     # ---- 吸附型装甲(爆反)跟随宿主: 宿主动随之动, 宿主亡随之消 ----
     era_follow(g["plates"], g["pigs"])
@@ -1223,14 +1335,17 @@ def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
     本轮开始时的完整装甲构型独立判定, 互不消耗 — 同一块装甲参与所有小扇
     的计算, 不会因某个小扇先接触到而让别的小扇跳过它; 全部算完再一次性
     删板/杀BVVD/画扇形。
-      - 射线途中每块板: 爆炸穿深 > 板等效厚度 → 标记消失, 穿深扣板厚
-        再减半继续向外; 穿不透 → 该射线截断在此板(板后不受伤害);
+      - 普通装甲: 爆炸穿深 > 板爆炸等效厚度才被穿透, 穿深扣板厚再减半;
+        爆反: 任何爆炸射线碰到即触发, 每股扣一次使用次数并截断该射线;
       - 射线走廊内的BVVD直接死。
     base_dir=扇形0°朝向(弧度, 屏幕坐标); boom_ang=(负界,正界)顺时针展开。
     jet_n=爆炸次数(引信触发后循环判定几遍): 0=不爆, 1=一次, 2=串联(前股
     完全判完、板真删了再算后股), 3=三连…股间顺序生效(后股跟着前股开洞)。"""
-    if d["boom_ang"] is None or jet_n <= 0 or not d["boom_pen"]:
-        return                     # 无扇形/爆炸0次/爆炸穿深0(如纯钢针): 什么都不发生
+    # 有装药的爆炸即使 boom_pen=0，也要能触发爆反；只是不能穿透普通装甲。
+    # 纯动能且没有爆炸扇形/装药时仍不走这里。
+    has_explosive_event = (d.get("fill") or 0) > 0 or (d.get("boom_pen") or 0) > 0
+    if d["boom_ang"] is None or jet_n <= 0 or not has_explosive_event:
+        return
     r = d["blast"]
     if r <= 0:
         r = BLAST_MIN_M * PX_PER_M      # 无装药破甲: 保底喷BLAST_MIN_M一圈
@@ -1243,7 +1358,8 @@ def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
     dead_pigs = []                      # 全程被杀的BVVD(跨股累计)
     for _jn in range(max(0, jet_n)):    # 爆炸次数: 0=不爆; 股间顺序(前股完全判完再算后股)
         reaches = [0.0] * JET_RAYS      # 每条射线画到的距离(每股独立一张扇形动画)
-        round_plates = []               # 本股炸毁的板(股内对所有小扇可见性不变)
+        round_plates = {}               # 普通装甲: plate -> 射流前沿到达比例
+        round_eras = {}                 # 爆反: 本股触发一次, 同一股多条射线不重复扣次数
         for i in range(JET_RAYS):
             fr = a0d + (a1d - a0d) * (i + 0.5) / JET_RAYS   # 扇心均匀采样
             aa = base_dir + math.radians(fr)
@@ -1257,37 +1373,66 @@ def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
             hits.sort(key=lambda hp: hp[0])
             rem = pen0                  # 每条小扇都带全额穿深, 互不消耗
             reach = r                   # 射线可达终点(被未穿透的板截断)
+            passed = []                 # 本条射线成功穿过的普通装甲及其交点
+            era_hit = None               # 爆反被任何爆炸射线碰到即触发, 并截断本射线
             for tt, pl in hits:
+                if pl.arn == "爆反":
+                    # 爆反与普通装甲不同: 不要求爆炸穿深先大于等效厚度。
+                    # 只要爆炸/射流碰到就启动, 本股内多条射线只算一次使用次数。
+                    era_hit = (tt, pl)
+                    reach = tt
+                    break
                 eff = pl.eff_he()       # 爆炸逐层用爆炸穿深等效(=动能等效×he_pen)
                 if rem > eff:           # 爆炸穿深>板爆炸等效厚度(不考虑角度等效)
-                    if pl not in round_plates:
-                        round_plates.append(pl)
+                    passed.append((tt, pl))
                     rem = (rem - eff) / 2.0   # 扣板厚再减半
                 else:
                     reach = tt          # 穿不透: 射线截断在此板
                     break
             reaches[i] = reach
-            # 射线杀伤BVVD(只到截断点为止, 板后BVVD受装甲保护不会隔板被杀)
-            ex, ey = x + rdx * reach, y + rdy * reach
-            for p in pigs:
-                if p.alive and p not in dead_pigs and \
-                   seg_dist(p.x, p.y, x, y, ex, ey) < JET_KILL:
-                    dead_pigs.append(p)
+            # 按本射线实际可见长度计算命中位置比例。扇形动画用同一比例扩展，
+            # 因此哪块板先被前沿碰到，哪块板就先消失。
+            ray_limit = max(1e-6, min(r, reach))
+            for tt, pl in passed:
+                arrival = min(1.0, tt / ray_limit)
+                round_plates[pl] = min(round_plates.get(pl, 1.0), arrival)
+            if era_hit is not None:
+                tt, pl = era_hit
+                arrival = min(1.0, tt / ray_limit)
+                round_eras[pl] = min(round_eras.get(pl, 1.0), arrival)
+            # 有爆炸穿深时才杀伤BVVD；boom_pen=0 的纯爆压仍可启动爆反，
+            # 但不能因为这次检测而越过普通装甲直接杀伤目标。
+            if pen0 > 0:
+                ex, ey = x + rdx * reach, y + rdy * reach
+                for p in pigs:
+                    if p.alive and p not in dead_pigs and \
+                       seg_dist(p.x, p.y, x, y, ex, ey) < JET_KILL:
+                        dead_pigs.append(p)
         # ---- 本股收尾: 统一生效+渲染本轮扇形, 再进下一股 ----
-        for pl in round_plates:         # 本股战果立即生效: 串联下一股对"前股开洞后"的构型判定
+        jet_anim = [x, y, r, a1d - a0d, FAN_COL, a0,
+                    -JET_SEQ_GAP * _jn, reaches]
+        for pl, arrival in round_plates.items():
+            # 判定/物理仍在本帧立即生效, 保证串联下一股能利用前股打出的通道；
+            # 视觉上则绑定本股动画，等扇形前沿真正到达该板时才隐藏它。
             pl.alive = False
-            # 视觉残留: 板先画到该股扇形整个放完(JET_SEQ_GAP×股序+JET_T帧)才消失,
-            # 扇形"吃"装甲的过程看得见(判定/物理仍当帧生效, 不受影响)
-            pl.ghost = max(pl.ghost, JET_SEQ_GAP * _jn + JET_T)
+            pl.ghost = 0
+            pl.visual_events.append((jet_anim, arrival))
+        for pl, arrival in round_eras.items():
+            # 爆反被本股爆炸碰到就扣一次使用次数；hits>0 时仍保留并继续挡后续股。
+            pl.consume_hit()
+            if not pl.alive:
+                pl.ghost = 0
+                pl.visual_events.append((jet_anim, arrival))
         # 全圆(榴弹类)补充: 圆内BVVD无死角杀伤(36条射线采样有间隙);
         # 隔板保护: 爆心→BVVD连线被"本股没炸掉的存活板"挡住则炸不到
-        if full:
+        if full and pen0 > 0:
             for p in pigs:
                 if p.alive and p not in dead_pigs and \
                    math.dist((x, y), (p.x, p.y)) < r and \
-                   not any(pl.alive and pl not in round_plates and
-                           seg_seg_dist((x, y), (p.x, p.y),
-                                        pl.p1, pl.p2) < pl.w / 2
+                   not any((pl in round_eras) or
+                           (pl.alive and pl not in round_plates and
+                            seg_seg_dist((x, y), (p.x, p.y),
+                                         pl.p1, pl.p2) < pl.w / 2)
                            for pl in plates):
                     dead_pigs.append(p)
         # 本股未穿提示: 全部射线被截断且一块板都没炸掉 → 扇形整体未穿
@@ -1297,8 +1442,7 @@ def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
         # 调小=两股重叠更连贯, ≥JET_T=前股画完后股才出现: 统一黄橙填充
         # 扇(全圆=36小扇拼满的整圆), 逐射线画到截断处; 不再另画圆形爆炸动画 —
         # 显示的就是判定用的扇形本身
-        g["jets"].append([x, y, r, a1d - a0d, FAN_COL, a0,
-                          -JET_SEQ_GAP * _jn, reaches])
+        g["jets"].append(jet_anim)
     # 跨股累计的BVVD战果统一生效
     for p in dead_pigs:
         p.alive = False
@@ -1320,54 +1464,285 @@ def plate_seg(p):
     return (cx - dx, cy - dy), (cx + dx, cy + dy)
 
 
+def _plate_rect_closest(pl, px, py):
+    """点到旋转装甲真实矩形的最近点(局部坐标夹取)。
+    若点已落在矩形内部, 返回距离最近的边界点, 便于识别头部受压方向。
+    """
+    a = math.radians(pl.ang)
+    ca, sa = math.cos(a), math.sin(a)
+    dx, dy = px - pl.cx, py - pl.cy
+    u = dx * ca + dy * sa
+    v = -dx * sa + dy * ca
+    hu, hv = pl.ln / 2.0, pl.w / 2.0
+
+    cu = max(-hu, min(hu, u))
+    cv = max(-hv, min(hv, v))
+    if -hu <= u <= hu and -hv <= v <= hv:
+        # 点在矩形内: 选最近的一条边, 避免最近点退化为点自身。
+        du, dv = hu - abs(u), hv - abs(v)
+        if du <= dv:
+            cu = hu if u >= 0 else -hu
+        else:
+            cv = hv if v >= 0 else -hv
+    return (pl.cx + cu * ca - cv * sa,
+            pl.cy + cu * sa + cv * ca)
+
+
+def _plate_corners(pl, dy=0.0):
+    """返回Plate真实旋转矩形四角; dy仅用于碰撞预测, 不修改对象。"""
+    a = math.radians(pl.ang)
+    ca, sa = math.cos(a), math.sin(a)
+    hx, hy = ca * pl.ln / 2, sa * pl.ln / 2
+    nx, ny = -sa * pl.w / 2, ca * pl.w / 2
+    cx, cy = pl.cx, pl.cy + dy
+    return ((cx - hx + nx, cy - hy + ny),
+            (cx + hx + nx, cy + hy + ny),
+            (cx + hx - nx, cy + hy - ny),
+            (cx - hx - nx, cy - hy - ny))
+
+
+def _plates_overlap(a, b, a_dy=0.0):
+    """SAT旋转矩形相交测试。只在实际矩形重叠时返回True, 接触边界不算穿透。"""
+    pa, pb = _plate_corners(a, a_dy), _plate_corners(b)
+    for poly in (pa, pb):
+        for i in (0, 1):
+            x1, y1 = poly[i]
+            x2, y2 = poly[i + 1]
+            ax, ay = -(y2 - y1), (x2 - x1)
+            length = math.hypot(ax, ay)
+            if length <= 1e-9:
+                continue
+            ax, ay = ax / length, ay / length
+            a_proj = [x * ax + y * ay for x, y in pa]
+            b_proj = [x * ax + y * ay for x, y in pb]
+            # 带极小容差, 避免浮点误差把刚好接触误判为持续穿透。
+            if max(a_proj) <= min(b_proj) + 1e-7 or \
+               max(b_proj) <= min(a_proj) + 1e-7:
+                return False
+    return True
+
+
+def _plate_vertical_contact(a, b, vertical_threshold=0.70):
+    """SAT最小穿透轴筛选竖直接触，避免中空外壳侧壁触发竖直顶升。
+
+    返回 (penetration, normal_y)，法线从b指向a。当前求解器只允许Y向
+    平移，因此最小穿透轴偏水平时不做竖直位置修正或冲量。
+    """
+    pa, pb = _plate_corners(a), _plate_corners(b)
+    min_overlap = float("inf")
+    min_axis = None
+    for poly in (pa, pb):
+        for i in range(4):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % 4]
+            ax, ay = -(y2 - y1), (x2 - x1)
+            length = math.hypot(ax, ay)
+            if length <= 1e-9:
+                continue
+            ax, ay = ax / length, ay / length
+            aproj = [x * ax + y * ay for x, y in pa]
+            bproj = [x * ax + y * ay for x, y in pb]
+            overlap = min(max(aproj), max(bproj)) - max(min(aproj), min(bproj))
+            if overlap <= 1e-7:
+                return 0.0, 0.0
+            if overlap < min_overlap:
+                min_overlap, min_axis = overlap, (ax, ay)
+    if min_axis is None:
+        return 0.0, 0.0
+    ax, ay = min_axis
+    if (a.cx - b.cx) * ax + (a.cy - b.cy) * ay < 0:
+        ax, ay = -ax, -ay
+    if abs(ay) < vertical_threshold:
+        return 0.0, 0.0
+    return min_overlap, ay
+
+
+def _plate_shift_up_to_separate(pl, other):
+    """计算pl向上平移多少才能与other刚好分离(二分法, 不使用任意8px阈值)。"""
+    if not _plates_overlap(pl, other):
+        return 0.0
+    hi = 1.0
+    limit = max(64.0, pl.ln + other.ln + pl.w + other.w)
+    while hi < limit and _plates_overlap(pl, other, -hi):
+        hi *= 2.0
+    if _plates_overlap(pl, other, -hi):
+        return 0.0                    # 极端几何情况下宁可不作错误的大幅位移
+    lo = 0.0
+    for _ in range(24):
+        mid = (lo + hi) / 2.0
+        if _plates_overlap(pl, other, -mid):
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _sync_plate_segment(pl):
+    """按当前中心/角度重算中心线端点。"""
+    a = math.radians(pl.ang)
+    dx, dy = math.cos(a) * pl.ln / 2, math.sin(a) * pl.ln / 2
+    pl.p1 = (pl.cx - dx, pl.cy - dy)
+    pl.p2 = (pl.cx + dx, pl.cy + dy)
+
+
+def _plate_overlap_groups(live):
+    """按关卡载入时记录的 fixed_overlap 关系, 求存活装甲的刚性连接组。
+    某块板被摧毁后, 它不再连接两侧, 剩余板自动按仍存在的连接关系分组。
+    """
+    unseen = set(live)
+    groups = []
+    while unseen:
+        root = unseen.pop()
+        group = [root]
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            for other in getattr(cur, "fixed_overlap", ()):
+                if other in unseen and other.alive and not other.ar.get("snap"):
+                    unseen.remove(other)
+                    group.append(other)
+                    stack.append(other)
+        groups.append(group)
+    return groups
+
+
+def _move_plate_group(group, dy):
+    """刚性组只作竖直平移, 组内相对位置与初始重叠关系保持不变。"""
+    if abs(dy) < 1e-12:
+        return
+    for pl in group:
+        pl.cy += dy
+        _sync_plate_segment(pl)
+
+
+def _group_bottom(group):
+    return max(pt[1] for pl in group for pt in _plate_corners(pl))
+
+
+def _group_center_y(group):
+    return sum(pl.cy for pl in group) / len(group)
+
+
+def _group_vertical_bounds(group):
+    """刚性装甲组在世界坐标中的上下边界。"""
+    corners = [pt for pl in group for pt in _plate_corners(pl)]
+    return min(pt[1] for pt in corners), max(pt[1] for pt in corners)
+
+
+def _group_mass(group):
+    """以装甲矩形面积近似质量; 同材质密度相同, 质量随体积(面积)变化。"""
+    return max(1.0, sum(max(1.0, pl.ln * pl.w) for pl in group))
+
+
+def _translate_group_y(group, dy):
+    if abs(dy) < 1e-10:
+        return
+    for pl in group:
+        pl.cy += dy
+        _sync_plate_segment(pl)
+
+
 def plates_fall(plates):
-    """装甲板无支撑坠落+板间碰撞支撑(细化): 板体线段与下方其他板体线段
-    距离≤两板半厚之和+2 → 算被托住(任意角度交叉/搭接都成立)。
-    无支撑整板下落速度与BVVD空中的下落一致(匀加速 vy+=0.4);
-    落到支撑面上贴住停稳。吸附型装甲(爆反, armors.csv snap=1)焊死不下坠。"""
+    """二维场景的竖直刚体约束求解器(保留装甲角度, 暂不模拟转动自由度)。
+
+    - 关卡初始重叠关系是固定连接; 存活成员组成刚性组, 组内相对位姿不变。
+    - 每个连接组独立受重力, 质量按装甲矩形面积估算。
+    - 组与组之间按真实旋转矩形SAT检测接触, 以质量加权方式分摊穿透修正。
+    - 地面作为静态约束; 多轮迭代求解堆叠接触, 不再把上方整组任意向上抬升。
+    - 仅允许装甲组沿Y轴平移, 因此不引入未经验证的角速度/转动惯量行为。
+    """
+    live = [pl for pl in plates if pl.alive and not pl.ar.get("snap")]
     for pl in plates:
-        if not pl.alive or pl.ar.get("snap"):
-            continue
-        seg1 = pl.p1, pl.p2
-        half1 = pl.w / 2
-        low = max(pl.p1, pl.p2, key=lambda e: e[1])     # 最低端点
-        sup = None
-        if low[1] >= GROUND - 6:                 # 端点离地面6px内算落地支撑
-            sup = GROUND
-        else:
-            for o in plates:
-                if o is pl or not o.alive or o.ar.get("snap"):
-                    continue    # 吸附型(爆反)不与任何物体有力的作用: 不托任何板
-                seg2 = o.p1, o.p2
-                # 用户口径: 只要与任何物体接触就有支撑(任意角度交叉/搭接都成立)。
-                # 方向用接触点判: 对方板上离本板端点最近的接触点不高于本板中心
-                # → 是"在下面托着"(排除挂在他板下沿)
-                if seg_seg_dist(*seg1, *seg2) < half1 + o.w / 2 + 2:
-                    c1 = seg_closest(pl.p1[0], pl.p1[1], o.p1[0], o.p1[1],
-                                     o.p2[0], o.p2[1])
-                    c2 = seg_closest(pl.p2[0], pl.p2[1], o.p1[0], o.p1[1],
-                                     o.p2[0], o.p2[1])
-                    cp = c1 if math.dist(pl.p1, c1) <= math.dist(pl.p2, c2) else c2
-                    if cp[1] >= pl.cy - 2:
-                        sup = o.top_edge()[1] if sup is None else \
-                            min(sup, o.top_edge()[1])
-        if sup is not None:
-            # 有支撑: 若还在下落中, 平移贴住支撑面后停住
-            if getattr(pl, "vy", 0.0):
-                pl.cy += sup - low[1] if sup - low[1] < 8 else 0
-                pl.vy = 0.0
-                a = math.radians(pl.ang)
-                dx, dy = math.cos(a) * pl.ln / 2, math.sin(a) * pl.ln / 2
-                pl.p1 = (pl.cx - dx, pl.cy - dy)
-                pl.p2 = (pl.cx + dx, pl.cy + dy)
-        else:
-            # 无支撑: 匀加速下落(与BVVD同款 vy+=0.4), 端点重算
-            pl.vy = getattr(pl, "vy", 0.0) + 0.4
-            pl.cy += pl.vy
-            a = math.radians(pl.ang)
-            dx, dy = math.cos(a) * pl.ln / 2, math.sin(a) * pl.ln / 2
-            pl.p1 = (pl.cx - dx, pl.cy - dy)
-            pl.p2 = (pl.cx + dx, pl.cy + dy)
+        pl.frame_dy = 0.0
+        pl.frame_ay = 0.0
+    if not live:
+        return
+
+    old_vy = {id(pl): getattr(pl, "vy", 0.0) for pl in live}
+    old_cy = {id(pl): pl.cy for pl in live}
+    groups = _plate_overlap_groups(live)
+    records = []
+
+    # 连接组作为单一刚体积分。统一组内速度，消除历史帧遗留的组内速度差。
+    for group in groups:
+        mass = _group_mass(group)
+        vy0 = sum(getattr(pl, "vy", 0.0) * max(1.0, pl.ln * pl.w)
+                  for pl in group) / mass
+        vy = max(-12.0, min(12.0, vy0 + PIG_G))
+        _translate_group_y(group, vy)
+        for pl in group:
+            pl.vy = vy
+        top, bottom = _group_vertical_bounds(group)
+        records.append({"plates": group, "mass": mass, "vy": vy,
+                        "top": top, "bottom": bottom, "grounded": False})
+
+    # 迭代接触约束。每次修正只分摊给发生接触的两个刚体，
+    # 不会像旧算法那样把某个上方结构整体按最大穿透量抬走。
+    for _iteration in range(10):
+        # 地面约束先处理, 地面接触组视为静态支撑体。
+        for rec in records:
+            group = rec["plates"]
+            top, bottom = _group_vertical_bounds(group)
+            if bottom > GROUND:
+                _translate_group_y(group, GROUND - bottom)
+                rec["vy"] = min(0.0, rec["vy"])
+                rec["grounded"] = True
+            elif abs(bottom - GROUND) < 0.05 and rec["vy"] >= 0:
+                rec["vy"] = 0.0
+                rec["grounded"] = True
+            rec["top"], rec["bottom"] = _group_vertical_bounds(group)
+
+        # 组间接触按SAT接触法线筛选：只处理当前Y向自由度可解决的接触。
+        for i in range(len(records)):
+            for j in range(i + 1, len(records)):
+                a, b = records[i], records[j]
+                ga, gb = a["plates"], b["plates"]
+                contacts = []
+                for pa in ga:
+                    for pb in gb:
+                        penetration, normal_y = _plate_vertical_contact(pa, pb)
+                        if penetration > 1e-5:
+                            contacts.append((penetration, normal_y))
+                if not contacts:
+                    continue
+
+                # normal从b指向a；屏幕坐标Y轴向下，normal_y>0表示a在下方。
+                penetration, normal_y = max(contacts, key=lambda item: item[0])
+                lower, upper = (a, b) if normal_y > 0.0 else (b, a)
+                lower_inv = 0.0 if lower["grounded"] else 1.0 / lower["mass"]
+                upper_inv = 0.0 if upper["grounded"] else 1.0 / upper["mass"]
+                inv_sum = lower_inv + upper_inv
+                if inv_sum <= 0.0:
+                    continue
+
+                # 下方刚体向下、上方刚体向上; 根据逆质量分配位置修正。
+                correction = penetration + 0.015
+                _translate_group_y(lower["plates"], correction * lower_inv / inv_sum)
+                _translate_group_y(upper["plates"], -correction * upper_inv / inv_sum)
+
+                # 非弹性法向冲量: 接触后消除相互靠近的竖直相对速度。
+                rel = lower["vy"] - upper["vy"]
+                if rel < 0.0:
+                    impulse = -rel / inv_sum
+                    lower["vy"] += impulse * lower_inv
+                    upper["vy"] -= impulse * upper_inv
+                lower["top"], lower["bottom"] = _group_vertical_bounds(lower["plates"])
+                upper["top"], upper["bottom"] = _group_vertical_bounds(upper["plates"])
+
+    # 最终地面钳制与状态回写; 组内所有成员共享刚体速度。
+    for rec in records:
+        group = rec["plates"]
+        top, bottom = _group_vertical_bounds(group)
+        if bottom > GROUND:
+            _translate_group_y(group, GROUND - bottom)
+            rec["vy"] = min(0.0, rec["vy"])
+            rec["grounded"] = True
+        if rec["grounded"] and rec["vy"] > 0.0:
+            rec["vy"] = 0.0
+        for pl in group:
+            pl.vy = rec["vy"]
+            pl.frame_dy = pl.cy - old_cy[id(pl)]
+            pl.frame_ay = pl.vy - old_vy[id(pl)]
 
 
 def era_follow(plates, pigs):
@@ -1425,24 +1800,45 @@ def hit_plate_g(g, sh, pl, seg_p0, seg_p1, explode, _sj=None, add_float=None):
     eff = pl.eff_ke()                    # 动能等效厚度(击穿判定/引信扣减用; 爆反=eq)
     # 瞬发: 永不跳弹碰到就炸; HESH碎甲弹=塑性炸药糊板即爆, 引信撞板必打火(用户口径)
     instant = (sh.fuz is not None and sh.fuz <= 1.0) or sh.d["typ"] == "HESH"
-    # ---- 爆反(ERA): 一次性, 被任何弹种命中即引爆自身报废(用户口径)。
-    #      顺序关键: 瞬发起爆时先 explode 再 consume_hit — explode同步跑完全部
-    #      射流判定, 爆反全程可见(射线扫到它按爆炸等效拦/扣), 判完才报废;
-    #      若先标死, 射线绕过它直击身后装甲。非瞬发(动能/延时引信): 接触即
-    #      扣穿深+当场报废, 弹继续飞(账不清等下一次 — 纯动能弹不起爆就赖账了)
+    # ---- 爆反(ERA): 任意弹药直接命中都启动并消耗一次使用次数。
+    #      瞬发弹先执行爆炸扇形, 再确认扣次, 避免爆反提前消失而让射流绕过;
+    #      非瞬发弹按爆反的动能等效厚度判定: 穿透才继续飞, 未穿透则弹体终止。
     if pl.arn == "爆反":
         sparks_local(g, cx, cy, 8, (255, 170, 60))
         g["booms"].append([cx, cy, 18, 0])
         if instant:
+            # 瞬发弹直接在爆反表面起爆。爆炸扇形若已扫到这块爆反，
+            # fan_damage_g 会负责扣次数；若射线起点/角度没再次相交，则这里补扣一次。
+            hits_before = pl.hits
             sh.state = "done"
             boom_dir = 0.0 if sh.d["boom_world"] else math.atan2(uy, ux)
             explode(cx, cy, sh.d, boom_dir, jet_n=max(0, int(sh.d.get("jet_n", 1))))
-            pl.consume_hit()             # 判定完全结束后才报废(射线全程可见)
+            if pl.alive and pl.hits == hits_before:
+                pl.consume_hit()
             return True
-        sh.worn += min(max(sh.pen(), sh.d["boom_pen"]),
-                       pl.eff_he())      # 爆反削穿深按其爆炸等效(=动能等效×he_pen)
-        pl.consume_hit()                 # 剩1次 → 扣到0=被炸飞(一次性)
-        return False                     # 弹不消耗, 减穿深后继续
+
+        # 动能/延时弹: 爆反必定启动并消耗一次使用次数。
+        # 能否继续飞行仍按爆反的动能等效厚度判断，而不是误用爆炸等效厚度。
+        pen_now = sh.pen()
+        era_eff = pl.eff_ke()
+        pl.consume_hit()
+        if pen_now >= era_eff:
+            sh.worn += era_eff
+            if sh.fuz is not None:
+                sh.fuz -= era_eff
+            _sk = pierce_slow_k(pen_now, era_eff,
+                                (sh.d["fill"] or 0) > 0 or sh.d["boom_pen"] > 0)
+            sh.vx, sh.vy = sh.vx * _sk, sh.vy * _sk
+            _sp2 = math.hypot(sh.vx, sh.vy) or 1
+            sh.x = cx + sh.vx / _sp2 * (pl.w / 2 + 12)
+            sh.y = cy + sh.vy / _sp2 * (pl.w / 2 + 12)
+            sh.cooldown, sh.cd_plate = 1, pl
+            return False               # 穿透爆反后继续飞
+
+        add_float("未穿!", cx, cy - 24, C_RED)
+        sparks_local(g, cx, cy, 5, (200, 205, 215))
+        sh.state = "done"              # 未穿透爆反: 弹体终止, 不再命中后方BVVD
+        return True
     if pl.hits != 0:                     # 有限次数装甲(-1无限/N>0)挨这一发
         pl.consume_hit()
     # ---- 入射角(弹速与板法线夹角, 0=垂直板面) ----
@@ -1683,11 +2079,10 @@ def main():
     mode = "menu"            # menu | select | play | edit
     sel = 0
     info_open = False
-    bgm_on = True            # BGM开关(右下角音符按钮, 进游戏默认开启)
     ed = {"tool": "plate", "T": 100, "r": 18, "drag": None, "saved": 0, "arn": 0,
           "rename": None,          # rename=None非输入态, 字符串=改名输入缓冲
           "ammo_open": False}      # 弹药设置面板开(左库点加/右舱点删)
-    g = {}
+    g = {"bgm_on": True}     # BGM开关(右下角音符按钮)唯一状态源: handle_play画按钮也读它
     running = True
 
     # ---------- 布局矩形 ----------
@@ -1923,8 +2318,8 @@ def main():
                 pos = to_logic(*e.pos)
                 # 右下角BGM音符开关(全模式常驻可用)
                 if bgm_btn().collidepoint(pos):
-                    bgm_on = not bgm_on
-                    if not bgm_on:
+                    g["bgm_on"] = not g.get("bgm_on", True)
+                    if not g["bgm_on"]:
                         pygame.mixer.music.stop()
                     continue
                 if mode == "menu":
@@ -2484,7 +2879,7 @@ def main():
 
         # 右下角BGM音符开关(全模式常驻)
         if mode != "play":               # play模式在handle_play里已画(盖在胜负层上)
-            draw_bgm_btn(screen, bgm_on)
+            draw_bgm_btn(screen, g.get("bgm_on", True))
         # 逻辑画布900×600 → 窗口: 自由拖拽窗口大小, 画面等比缩放锁3:2比例
         if WIN_W == W and WIN_H == H:
             window.blit(screen, (0, 0))
@@ -2498,7 +2893,7 @@ def main():
             window.fill((0, 0, 0))           # 3:2外黑边
             window.blit(_scaled, (0, 0))
         pygame.display.flip()
-        tick_bgm(AUD, bgm_on)            # BGM循环轮播(播完切下一首; 关=停)
+        tick_bgm(AUD, g.get("bgm_on", True))   # BGM循环轮播(播完切下一首; 关=停)
         clock.tick(60)
     pygame.quit()
 
