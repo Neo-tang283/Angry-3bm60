@@ -2017,6 +2017,14 @@ def sync_window():
     WIN_W, WIN_H = pygame.display.get_window_size()
 
 
+def view_rect():
+    """逻辑画布900×600 → 窗口的等比缩放视口: 返回 (缩放k, 左边距ox, 上边距oy)。
+    画面居中显示, 多余部分左右/上下黑边等宽(全屏时不再贴左)。"""
+    k = min(WIN_W / W, WIN_H / H)
+    tw, th = int(W * k), int(H * k)
+    return k, (WIN_W - tw) // 2, (WIN_H - th) // 2
+
+
 def main():
     global BVVD_IMG
     os.environ["SDL_IME_SHOW_UI"] = "1"   # 输入法候选框跟随光标显示(改名打拼音用)
@@ -2029,10 +2037,11 @@ def main():
     screen = pygame.Surface((W, H))
 
     def to_logic(mx, my):
-        """物理窗口坐标 → 逻辑画布坐标: 画面等比缩放, 逆缩放换算。"""
+        """物理窗口坐标 → 逻辑画布坐标: 画面等比缩放居中, 逆缩放换算(先减黑边偏移)。"""
         if WIN_W == W and WIN_H == H:
             return mx, my
-        return mx * W / WIN_W, my * H / WIN_H
+        k, ox, oy = view_rect()
+        return (mx - ox) / k, (my - oy) / k
     clock = pygame.time.Clock()
     # 字体: 直接加载随包分发的 font/ 字体文件, 不走 SysFont —— SysFont 首次调用会扫注册表
     # 全部字体, 个别机器注册表里某条字体值是整数(REG_DWORD), pygame 拿它当路径
@@ -2123,6 +2132,15 @@ def main():
                  over=None, booms=[], floats=[], jets=[], parts=[], aim=None,
                  _aud=AUD)
 
+    def open_select():
+        """进入选关并自动滚到当前关卡所在页(关卡数无上限, 4列×2行/页)。"""
+        nonlocal mode
+        mode = "select"
+        _rows = (len(levels) + 3) // 4
+        _r = cur_level // 4
+        g["select_scroll"] = max(0, min(_r - 1 if _r >= 2 else 0,
+                                        max(0, _rows - 2)))
+
     def swap_shell():
         # 装填时跳到还有剩余弹的弹种(当前弹没弹了就轮到下一可用弹)
         nonlocal sel
@@ -2193,7 +2211,7 @@ def main():
                 sc = e.scancode
                 if mode == "menu":
                     if sc == pygame.KSCAN_RETURN or sc == pygame.KSCAN_SPACE:
-                        mode = "select"
+                        open_select()
                 elif mode == "select":
                     if sc == pygame.KSCAN_ESCAPE:
                         mode = "menu"
@@ -2207,7 +2225,7 @@ def main():
                         reset_level()
                     elif sc == pygame.KSCAN_ESCAPE:
                         g["info_open"] = False
-                        mode = "select"
+                        open_select()
                     elif pygame.KSCAN_1 <= sc <= pygame.KSCAN_9:
                         idx = sc - pygame.KSCAN_1
                         _ls = level_shells()
@@ -2254,11 +2272,13 @@ def main():
                         ed["tool"] = "pig"
                     elif sc == pygame.KSCAN_3:
                         ed["tool"] = "erase"
-            elif e.type == pygame.WINDOWRESIZED:
-                sync_window()            # 画面在绘制段按窗口尺寸等比缩放
+            elif e.type in (pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
+                sync_window()            # 画面在绘制段按窗口尺寸等比缩放(全屏切换也走这里)
             elif e.type == pygame.MOUSEWHEEL:
                 if mode == "select":           # 选关: 上下翻卡牌页
-                    g["select_scroll"] = max(0, g.get("select_scroll", 0) - e.y)
+                    _rows = (len(levels) + 3) // 4
+                    g["select_scroll"] = max(0, min(g.get("select_scroll", 0) - e.y,
+                                                    max(0, _rows - 2)))
                 elif mode == "play" and not g.get("info_open"):
                     _ls = level_shells()
                     if _ls:                        # 空舱不轮换
@@ -2280,7 +2300,9 @@ def main():
                         continue
                     # 槽位行横滚(鼠标压在槽位区: 上滚左移/下滚右移)
                     if 10 <= _pos[1] <= 44:
-                        ed["slot_scroll"] = max(0, ed.get("slot_scroll", 0) - e.y)
+                        ed["slot_scroll"] = max(0, min(
+                            ed.get("slot_scroll", 0) - e.y,
+                            max(0, len(levels) - (W // 130 - 2))))
                         continue
                     # 材质条横滚
                     if ed["tool"] == "plate" and 130 <= _pos[1] <= 158:
@@ -2300,11 +2322,12 @@ def main():
                     if slot_hit is not None:
                         ed["cur"] = slot_hit
                         set_cur_level(slot_hit)   # 与play的cur_level同步
-                    elif new_r and new_r.collidepoint(pos) and len(levels) < 8:
+                    elif new_r and new_r.collidepoint(pos):
                         levels.append(empty_level())
                         save_levels(levels)
                         ed["cur"] = len(levels) - 1
                         set_cur_level(len(levels) - 1)
+                        ed["slot_scroll"] = max(0, len(levels) - (W // 130 - 2))
                     elif pos[1] < 60 or pos[1] > GROUND:
                         pass                     # 顶部按钮区/地面下不画板
                     elif ed["tool"] == "plate":
@@ -2326,7 +2349,7 @@ def main():
                     btns = g.get("_menu_btns", [])
                     if len(btns) > 1:
                         if btns[0].collidepoint(pos):
-                            mode = "select"
+                            open_select()
                         elif btns[1].collidepoint(pos):
                             mode = "edit"
                             ed.setdefault("cur", 0)
@@ -2449,11 +2472,12 @@ def main():
                             if slot_hit is not None:
                                 ed["cur"] = slot_hit
                                 set_cur_level(slot_hit)
-                            elif new_r and new_r.collidepoint(pos) and len(levels) < 8:
+                            elif new_r and new_r.collidepoint(pos):
                                 levels.append(empty_level())
                                 save_levels(levels)
                                 ed["cur"] = len(levels) - 1
                                 set_cur_level(len(levels) - 1)
+                                ed["slot_scroll"] = max(0, len(levels) - (W // 130 - 2))
                             elif pos[1] < 76 or pos[1] > GROUND:
                                 pass             # 顶部按钮区/地面下不画板
                             elif ed["tool"] == "plate":
@@ -2702,10 +2726,19 @@ def main():
             else:
                 prm = f"BVVD半径 r={ed['r']}"
                 screen.blit(font.render(prm, True, BLACK), (10, 116))
-            # 关卡槽位按钮(横向滚动: ed["slot_scroll"]=最左可见槽位)
+            # 关卡槽位按钮(横向滚动: ed["slot_scroll"]=最左可见槽位; 关卡数无上限)
             _sv = W // 130 - 2                     # 可视槽位数(留右侧空隙)
             ed["slot_scroll"] = max(0, min(ed.get("slot_scroll", 0),
-                                           max(0, len(levels) - 1)))
+                                           max(0, len(levels) - _sv)))
+            # 当前关卡变化(切关/新建/删关)且滚出可视区时才自动跟随;
+            # 不能每帧都夹——否则滚轮翻到别的槽位会被当前关卡拉回, 看起来滚不动
+            _ec = ed.get("cur", 0)
+            if _ec != ed.get("_slot_cur_seen"):
+                ed["_slot_cur_seen"] = _ec
+                if _ec < ed["slot_scroll"]:
+                    ed["slot_scroll"] = _ec
+                elif _ec >= ed["slot_scroll"] + _sv:
+                    ed["slot_scroll"] = _ec - _sv + 1
             g["_ed_slots"] = {}
             for i, l in enumerate(levels):
                 if i < ed["slot_scroll"] or i >= ed["slot_scroll"] + _sv:
@@ -2717,16 +2750,14 @@ def main():
                 tt = small.render(f"{i + 1}.{l.get('name', '')[:8]}", True, BLACK)
                 screen.blit(tt, (r_.x + 6, r_.y + 6))
                 g["_ed_slots"][i] = r_
-            if len(levels) < 8:
-                # 新建按钮锁定在4号槽右侧(用户口径: 不随关卡数右移, 少于4关也固定)
-                _nx = 10 + 4 * 130 - ed["slot_scroll"]
-                r_ = pygame.Rect(_nx, 10, 60, 30)
-                if r_.right > 10:               # 滚出可视区就不画
-                    pygame.draw.rect(screen, (200, 230, 200), r_, border_radius=6)
-                    pygame.draw.rect(screen, BLACK, r_, 2, border_radius=6)
-                    tt = small.render("＋新建", True, BLACK)
-                    screen.blit(tt, (r_.x + 6, r_.y + 6))
-                    g["_ed_new"] = r_
+            # 新建按钮固定在4个可视槽右侧(不随关卡数右移, 关卡数无上限)
+            _nx = 10 + _sv * 130
+            r_ = pygame.Rect(_nx, 10, 60, 30)
+            pygame.draw.rect(screen, (200, 230, 200), r_, border_radius=6)
+            pygame.draw.rect(screen, BLACK, r_, 2, border_radius=6)
+            tt = small.render("＋新建", True, BLACK)
+            screen.blit(tt, (r_.x + 6, r_.y + 6))
+            g["_ed_new"] = r_
             if ed["saved"] > 0:
                 ed["saved"] -= 1
                 screen.blit(mid.render("已保存 ✓", True, (30, 140, 50)), (W - 120, 12))
@@ -2869,7 +2900,14 @@ def main():
                     _cur_x += _it.get_width()
                 screen.blit(font.render("|", True, BLACK), (_cur_x, _ib.y + 8))
                 # 候选窗锚到输入框: SDL开SDL_IME_SHOW_UI后由系统画在光标处
-                pygame.key.set_text_input_rect(_ib)
+                # (set_text_input_rect要窗口物理坐标: 缩放居中模式下换算)
+                if WIN_W == W and WIN_H == H:
+                    pygame.key.set_text_input_rect(_ib)
+                else:
+                    _k, _ox, _oy = view_rect()
+                    pygame.key.set_text_input_rect(pygame.Rect(
+                        round(_ib.x * _k) + _ox, round(_ib.y * _k) + _oy,
+                        round(_ib.w * _k), round(_ib.h * _k)))
                 screen.blit(small.render("输入新关卡名(最多6字) · 回车确认 · ESC取消", True, (90, 90, 90)),
                             (_ib.x, _ib.y + 40))
             help1 = small.render("装甲工具: 点材质条选类型 · 装甲板类拖拽画 · 爆反点击贴附(贴装甲板/BVVD表面) · 1/2/3切工具", True, BLACK)
@@ -2884,14 +2922,14 @@ def main():
         if WIN_W == W and WIN_H == H:
             window.blit(screen, (0, 0))
         else:
-            k = min(WIN_W / W, WIN_H / H)
+            k, ox, oy = view_rect()
             tw, th = int(W * k), int(H * k)
             # smoothscale要求目标surface尺寸==给定尺寸; RESIZABLE的display
             # surface=窗口真实大小(933×601这类任意值), 直接当目标必炸。
-            # 不传dst=每次返回新surface再blit(多余部分黑边)。
+            # 不传dst=每次返回新surface再blit(多余部分黑边, 居中黑边等宽)。
             _scaled = pygame.transform.smoothscale(screen, (tw, th))
             window.fill((0, 0, 0))           # 3:2外黑边
-            window.blit(_scaled, (0, 0))
+            window.blit(_scaled, (ox, oy))
         pygame.display.flip()
         tick_bgm(AUD, g.get("bgm_on", True))   # BGM循环轮播(播完切下一首; 关=停)
         clock.tick(60)
