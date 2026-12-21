@@ -55,6 +55,8 @@ FAN_COL = (255, 140, 0)    # 爆炸/射流扇形统一颜色(深黄橙): 不再�
 RICO_K = 0.9               # 强制跳弹角系数(打装甲板): 判定用跳弹角=表值×此系数。
                            # 例: 表72°×0.9=64.8°→72°的弹按64.8°判(更易跳); 1.0=按表判
 RICO_K_PIG = 0.7           # 强制跳弹角系数(打BVVD): 同款算法只对BVVD生效, 单独可调
+RACK_KE_TH = 20.0          # 弹药架初始抗动能穿深(mm): 炮弹剩余动能穿深>弹药架当前抗穿深才殉爆
+RACK_HE_TH = 10.0          # 弹药架爆炸射流殉爆阈值(mm): 穿过沿途装甲后的剩余爆炸穿深>10才殉爆
 
 # ================= 布局与节奏 =================
 W, H = 900, 600            # 逻辑分辨率恒900×600(世界坐标=关卡基准坐标)
@@ -76,6 +78,12 @@ JET_GROW = 12              # 射流伸展到全长所用帧数(放慢)
 JET_SEQ_GAP = 10           # 串联多股射流的渲染起始帧差(股n起始帧=-JET_SEQ_GAP×n)
 JET_RAYS = 36              # 扇形爆炸采样射线数(全扇均匀, 用于逐层炸甲/杀BVVD)
 BOOM_T = 22                # 爆炸动画帧数
+# 屏幕中央提示("摧毁单位"/"任务完成"/"任务失败"): 突然出现, 停留后渐隐(帧@60fps)
+KILL_BANNER_HOLD = 90      # "摧毁单位"停留 1.5 秒
+KILL_BANNER_FADE = 30      # 之后 0.5 秒渐渐消失
+BANNER_FONT_SIZE = 37      # 屏幕中央提示字号(常规体不加粗; 原44px缩小约1/6)
+CREW_VOICE_DELAY = 60      # BVVD阵亡后延迟播放成员组语音(帧@60fps = 1秒)
+# 成员组语音语种不写死: 启动时扫 sound/crew/ 下的子文件夹(按字母顺序)作为下拉菜单选项
 
 JET_KILL = JET_KILL_M * PX_PER_M      # 扇形射线杀伤半径(px)
 BLAST_MAX = BLAST_MAX_M * PX_PER_M    # 爆炸半径上限(px)
@@ -108,6 +116,11 @@ C_RED = (200, 40, 40)
 C_BLUE = (50, 90, 200)
 C_ORANGE = (230, 120, 20)
 C_HOVER = (255, 150, 30)   # 悬停高亮橙(板高亮+厚度标注)
+# 弹药箱配色(军绿箱体, 比UI黄更沉稳): 箱体/顶盖/描边/铆钉/弹药条
+RACK_BODY = (108, 118, 72)     # 军绿箱体
+RACK_LID = (128, 138, 90)      # 顶盖(略亮, 上浅下深立体感)
+RACK_EDGE = (52, 58, 36)       # 深橄榄描边/角件/铆钉
+RACK_AMMO = (40, 44, 28)       # 弹药条(深绿黑, 箱内弹药)
 
 
 # 弹种数据从 shells.csv 读取: SHELLS=按文件顺序的列表, SHELL_DICT=按名称的字典
@@ -347,10 +360,18 @@ def seg_rect_hit(p0, p1, cx, cy, ln, ang, w, slack=0.0):
 
 
 def ricochet(sh, nx, ny):
-    """跳弹: 保留切向速度为主, 法向小幅反弹(贴着表面弹飞, 而不是镜像弹回)。"""
+    """跳弹: 切向保留 TANGENT_K, 法向反弹 NORMAL_K 决定出射方向;
+    最后归一化使总速度严格等于入射速度(能量守恒)。"""
+    TANGENT_K = 0.7      # 切向(越小出射角越陡)
+    NORMAL_K = 1.0        # 法向(反弹陡度)
+    sp0 = math.hypot(sh.vx, sh.vy) or 1.0
     dot = sh.vx * nx + sh.vy * ny
-    sh.vx = (sh.vx - dot * nx) * 0.85 - dot * nx * 0.25
-    sh.vy = (sh.vy - dot * ny) * 0.85 - dot * ny * 0.25
+    vt_x, vt_y = sh.vx - dot * nx, sh.vy - dot * ny
+    vx = vt_x * TANGENT_K - dot * nx * NORMAL_K
+    vy = vt_y * TANGENT_K - dot * ny * NORMAL_K
+    sp1 = math.hypot(vx, vy) or 1.0
+    sh.vx = vx / sp1 * sp0          # 归一化回入射速度
+    sh.vy = vy / sp1 * sp0
 
 
 def ray_seg_len(x0, y0, dx, dy, maxlen, p1, p2):
@@ -514,6 +535,8 @@ class Pig:
         self.alive = True
         self.vy = 0.0
         self.vx = 0.0        # 斜板下滑水平速度(沿板加速, 空中惯性缓降)
+        self.frame_dx = 0.0  # 本帧实际位移(含弹药架托举修正), 胜负闸门判断静止用
+        self.frame_dy = 0.0
         # 图标宽=r*2.2: 图片实体占画布92% → 躯体半宽≈r×1.01, 与碰撞圆对齐
         # (旧r*3导致视觉半径25>碰撞圆18, 看着打中却判偏心跳弹)
         self.icon = pygame.transform.smoothscale(BVVD_IMG, (int(r * 2.2),) * 2)
@@ -624,9 +647,12 @@ class Pig:
         4) 砸死按相对接触法线速度判定, 避免把侧擦误判为落砸。
         """
         if not self.alive:
+            self.frame_dx = 0.0
+            self.frame_dy = 0.0
             return
 
         # ---- 自由运动 ----
+        x0, y0 = self.x, self.y
         self.vy += PIG_G
         self.x += self.vx
         self.y += self.vy
@@ -641,6 +667,7 @@ class Pig:
                 # snap=1的爆反在上面的过滤条件中排除, 不会触发压头死亡。
                 if self._head_crushed(pl):
                     self.alive = False
+                    self.frame_dx, self.frame_dy = 0.0, 0.0
                     floats.append(["压死!", self.x, self.y - 30, 60, C_RED])
                     return
                 cxp, cyp = pl.closest(self.x, self.y)
@@ -656,6 +683,7 @@ class Pig:
                 impact = max(0.0, -vn)
                 if ny < -0.08 and impact > CRUSH_SPD:
                     self.alive = False
+                    self.frame_dx, self.frame_dy = 0.0, 0.0
                     floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
                     return
 
@@ -704,6 +732,7 @@ class Pig:
             impact = max(0.0, self.vy)
             if impact > CRUSH_SPD:
                 self.alive = False
+                self.frame_dx, self.frame_dy = 0.0, 0.0
                 floats.append(["砸死!", self.x, GROUND - 30, 60, C_RED])
                 return
             self.y = GROUND - self.r
@@ -727,6 +756,7 @@ class Pig:
                 if rel_vertical > CRUSH_SPD:
                     self.alive = False
                     q.alive = False
+                    self.frame_dx, self.frame_dy = 0.0, 0.0
                     floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
                     break
                 nx, ny = (dx / dist, dy / dist) if dist > 1e-6 else (1.0, 0.0)
@@ -743,10 +773,236 @@ class Pig:
                     q.vx -= impulse * nx
                     q.vy -= impulse * ny
                 break
+        self.frame_dx = self.x - x0
+        self.frame_dy = self.y - y0
 
     def draw(self, s):
         if self.alive:
             s.blit(self.icon, self.icon.get_rect(center=(round(self.x), round(self.y))))
+
+
+class Rack:
+    """弹药架: 独立于装甲(Plate)/BVVD(Pig)的黄色方形实体, 中间黑色横条=存放的弹药。
+    装药量charge(kg)是唯一变量, 滚轮分段步进(与装甲厚度同款策略):
+      >1kg每1kg步进 / >200g每100g / >20g每10g / <20g每1g。
+    殉爆判定(两个游戏性系数, 顶部RACK_KE_TH/RACK_HE_TH):
+      动能穿深>弹药架当前剩余抗穿深 → 进入待殉爆状态;
+      否则不殉爆, 弹药架抗穿深扣除本次动能穿深。剩余抗穿深>初始值一半为黄,
+      <=初始值一半为红。爆炸射流剩余穿深>RACK_HE_TH(10mm)才殉爆;
+      不超过阈值不殉爆, 不扣弹药架抗穿深, 不改变颜色。
+    爆炸与弹药装药爆炸用同一套代码(fan_damage_g): 爆炸半径∝装药立方根(同弹种),
+    爆炸范围0-360写死(全圆)。
+    重力碰撞与装甲同款(竖直刚体求解器), 且与装甲/BVVD互相碰撞:
+    - 与装甲板: 关卡初始重叠=固定连接(同Plate.fixed_overlap), 否则按SAT最小
+      穿透轴分离(质量加权, 只解竖直方向), 可堆叠/可被砸;
+    - 与BVVD: 顶面托住BVVD(朝上法线), 侧面推开, 压到头顶1/3圆弧=压死;
+    - 受碰撞速度超过CRUSH_SPD(与BVVD受击砸死同款速度)也会殉爆。"""
+
+    def __init__(self, cx, cy, charge_g, size=None, size_h=None):
+        self.cx, self.cy = float(cx), float(cy)
+        self.charge_g = float(charge_g)     # 装药量(g)
+        # 长方形箱体: size=宽(px), size_h=高(px); 缺省=正方形(装药量开方缩放)
+        self.size = float(size) if size else self._side(self.charge_g)
+        self.size_h = float(size_h) if size_h else self.size
+        self.alive = True
+        self.damaged = 0.0                  # 累计被弹药架挡下的动能穿深(mm)
+        self.ke_resistance = float(RACK_KE_TH)  # 当前剩余抗动能穿深(mm), 初始20, 随命中递减
+        self.damage_color = None            # 受损颜色: None=原始绿色, 黄/红=受损程度
+        self.cookoff_timer = None           # 待殉爆剩余帧数; None=未进入殉爆
+        self.cookoff_total = 0              # 本次随机引信总帧数(用于按总时长均分两次闪烁)
+        self.cookoff_elapsed = 0            # 待殉爆已经过帧数(用于红色闪烁)
+        self.vy = 0.0                       # 竖直速度(px/帧, 与装甲板同款)
+        self.frame_dy = 0.0
+        self.frame_ay = 0.0
+        self.mass = max(1.0, self.charge_g / 100.0)   # 质量=装药kg×10(装药越大越重)
+        self.grounded = False               # 本帧是否被地面/支撑面托住
+        self.fixed_overlap = set()          # 关卡初始重叠的装甲: 视为固定连接(同Plate)
+
+    def corners(self, dy=0.0):
+        """长方形四角(世界坐标); dy仅用于碰撞预测, 不修改对象。"""
+        hw, hh = self.size / 2, self.size_h / 2
+        cx, cy = self.cx, self.cy + dy
+        return ((cx - hw, cy - hh), (cx + hw, cy - hh),
+                (cx + hw, cy + hh), (cx - hw, cy + hh))
+
+    def closest(self, px, py):
+        """点到长方形(轴对齐)的最近点。"""
+        hw, hh = self.size / 2, self.size_h / 2
+        return (max(self.cx - hw, min(self.cx + hw, px)),
+                max(self.cy - hh, min(self.cy + hh, py)))
+
+    def top_edge(self):
+        """上边中点(供BVVD站立判定)。"""
+        return (self.cx, self.cy - self.size_h / 2)
+
+    def support(self, px, py, r, tolerance=1.0):
+        """长方形顶面是否承托圆(px,py,r): 返回(cx,cy,nx,ny,dist,min_dist)或None。
+        只认朝上法线(托举); 侧面/底面接触返回None(推开由调用方处理)。"""
+        hw = self.size / 2
+        qx = max(self.cx - hw, min(self.cx + hw, px))
+        qy = self.cy - self.size_h / 2            # 顶面
+        dx, dy = px - qx, py - qy
+        dist = math.hypot(dx, dy)
+        min_dist = r + 0.5
+        if dist > min_dist + tolerance:
+            return None
+        if dist < 1e-6:
+            return (qx, qy, 0.0, -1.0, dist, min_dist)
+        nx, ny = dx / dist, dy / dist
+        if ny >= -0.08:                        # 法线不朝上: 不是支撑面
+            return None
+        return (qx, qy, nx, ny, dist, min_dist)
+
+    @staticmethod
+    def _side(charge_g):
+        """方形边长(px): 装药量开方缩放(200g→36px基准, 1kg→80px, 5kg→180px封顶)。"""
+        return max(24.0, min(180.0, 36.0 * math.sqrt(max(1.0, charge_g) / 200.0)))
+
+    @staticmethod
+    def step_g(charge_g):
+        """装药量滚轮步进(与装甲厚度同款策略): >1kg每1kg / >200g每100g /
+        >20g每10g / <20g每1g。返回步进量(g)。"""
+        # 阈值使用 >=，确保恰好到达 20g/200g/1000g 后立即切换档位，
+        # 避免出现 20→21→31 或 200→210→310 这样的跨档偏移。
+        if charge_g >= 1000.0:
+            return 1000.0
+        if charge_g >= 200.0:
+            return 100.0
+        if charge_g >= 20.0:
+            return 10.0
+        return 1.0
+
+    def boom_d(self):
+        """殉爆用的弹种dict: 与弹药装药爆炸同一套代码/同一半径公式,
+        爆炸范围0-360写死(全圆, 不随方向)。
+        爆炸半径从弹药架边缘起算: 中心起算半径(同HE公式) + 0.5×对角线长度
+        (中心到最远角的距离), 即爆炸从箱体边缘再向外扩一个原半径。
+        爆炸穿深按HE经验关系 32×装药kg^(1/3) 反推(与弹表HE弹实测吻合:
+        3OF45 7.65kg→63.1mm, M107 6.98kg→61.1mm, 均≈32×kg^(1/3))。"""
+        fill_kg = self.charge_g / 1000.0
+        blast_center = min(BLAST_MAX_M,
+                           (fill_kg ** (1.0 / 3.0)) * BLAST_FILL_K
+                           if fill_kg else 0.0) * PX_PER_M
+        half_diag = 0.5 * math.hypot(self.size, self.size_h)
+        return dict(name="弹药架殉爆", typ="RACK", img="", v0="0 m/s",
+                    v0_ms=0.0, pen=None, fill=fill_kg, mass=None,
+                    jet_pen=None, normalize=0.0, fuze_mm=None, jet_n=1,
+                    guided=False, top_attack=False,
+                    blast=blast_center + half_diag,
+                    boom_pen=32.0 * (fill_kg ** (1.0 / 3.0)),
+                    boom_ang=(0.0, 360.0), boom_world=False,
+                    color=(255, 140, 0), trait="", intro=[])
+
+    def hit(self, sh, seg_p0, seg_p1):
+        """炮弹撞弹药架(运动线段 vs 长方形)。返回:
+          "cookoff"=进入待殉爆状态(弹体已消耗) / "blocked"=挡下(弹体已消耗) / None=没碰到。
+        判定顺序: 先按运动线段找接触点, 再比较两种剩余穿深:
+        1) 动能穿深>弹药架当前剩余抗穿深 → 待殉爆; 否则扣除本次动能穿深;
+           剩余抗穿深>初始抗穿深一半时黄色, <=一半时红色。
+        2) 爆炸射流剩余穿深>RACK_HE_TH(10mm) → 待殉爆; 否则不殉爆且不扣值、不变色。
+        任一条件满足即可殉爆。"""
+        if not self.alive:
+            return None
+        hit = seg_rect_hit(seg_p0, seg_p1, self.cx, self.cy,
+                           self.size, 0.0, self.size_h, slack=8)
+        if hit is None:
+            return None
+        (cx, cy), _n = hit
+        if self.cookoff_timer is not None:
+            return "blocked"               # 待殉爆箱体仍是实体, 后续炮弹不能穿过
+        ke = sh.pen()                       # 当前剩余动能穿深(mm), 已扣除此前穿甲消耗
+        he = max(0.0, sh.d.get("boom_pen") or 0.0)  # 当前可用爆炸射流穿深(mm)
+        # 动能穿深与爆炸射流穿深是两条独立判定路径, 任一超过对应阈值即殉爆。
+        if ke > self.ke_resistance or he > RACK_HE_TH:
+            return "cookoff"
+
+        # 两种穿深均未达到殉爆条件: 弹药架挡下炮弹。
+        # 只有动能穿深会消耗弹药架自身的抗穿深; HE不足时不扣任何值、不改变颜色。
+        if ke > 0.0:
+            absorbed = min(ke, self.ke_resistance)
+            self.ke_resistance = max(0.0, self.ke_resistance - absorbed)
+            self.damaged += absorbed
+            if self.ke_resistance > (RACK_KE_TH * 0.5):
+                self.damage_color = (225, 203, 61)  # #E1CB3D 黄色
+            else:
+                self.damage_color = (222, 33, 33)   # #DE2121 红色
+        return "blocked"
+
+    def draw(self, s, hover=False):
+        """弹药箱外观: 军绿箱体; 受损后按剩余穿深变黄/红, 待殉爆时红色闪烁。"""
+        if not self.alive:
+            return
+        hw, hh = self.size / 2, self.size_h / 2
+        r = pygame.Rect(round(self.cx - hw), round(self.cy - hh),
+                        round(self.size), round(self.size_h))
+        if self.cookoff_timer is not None:
+            # 两次红色闪烁: 无论随机引信长短, 都均分为红/正常/红/正常四段。
+            # 因此始终完整闪两次, 最后一次熄灭后殉爆。
+            total = max(1, self.cookoff_total)
+            phase = min(3, (self.cookoff_elapsed * 4) // total)
+            flashing_red = (phase % 2 == 0)
+            if flashing_red:
+                body = lid = (255, 0, 0)             # #FF0000
+                edge, ammo = (105, 0, 0), (255, 0, 0)
+            else:
+                body = self.damage_color or RACK_BODY
+                lid, edge, ammo = RACK_LID, RACK_EDGE, RACK_AMMO
+        elif hover:
+            body, lid, edge, ammo = C_HOVER, C_HOVER, C_HOVER, C_ORANGE
+        elif self.damage_color is not None:
+            body = self.damage_color
+            # 顶盖比主体稍亮, 但保持用户指定的主体颜色。
+            lid = tuple(min(255, int(c + (255 - c) * 0.16)) for c in body)
+            edge, ammo = RACK_EDGE, RACK_AMMO
+        else:
+            body, lid, edge, ammo = RACK_BODY, RACK_LID, RACK_EDGE, RACK_AMMO
+        # 箱体(上浅下深: 顶盖条+主体, 立体感)
+        pygame.draw.rect(s, body, r)
+        lid_h = max(3, int(self.size_h * 0.16))
+        pygame.draw.rect(s, lid, pygame.Rect(r.x, r.y, r.w, lid_h))
+        pygame.draw.rect(s, edge, r, 3)
+        # 四角加固件(深色小方块, 军械箱特征)
+        if min(self.size, self.size_h) >= 34:
+            cs = max(4, int(min(self.size, self.size_h) * 0.14))   # 角件边长
+            for cx_, cy_ in ((r.x, r.y), (r.right - cs, r.y),
+                             (r.x, r.bottom - cs), (r.right - cs, r.bottom - cs)):
+                pygame.draw.rect(s, edge, pygame.Rect(cx_, cy_, cs, cs))
+        # 顶部提手(小矩形把手, 弹药箱特征)
+        if self.size >= 40:
+            hw_ = max(8, int(self.size * 0.3))
+            hh_ = max(3, int(self.size_h * 0.08))
+            hx = round(self.cx - hw_ / 2)
+            hy = r.y - hh_ + 1
+            pygame.draw.rect(s, edge, pygame.Rect(hx, hy, hw_, hh_),
+                             border_radius=2)
+        # 铆钉(箱体边缘小圆点)
+        if min(self.size, self.size_h) >= 46:
+            rr = max(2, int(min(self.size, self.size_h) * 0.045))
+            inset = max(5, int(min(self.size, self.size_h) * 0.12))
+            for rx, ry in ((r.x + inset, r.y + inset),
+                           (r.right - inset, r.y + inset),
+                           (r.x + inset, r.bottom - inset),
+                           (r.right - inset, r.bottom - inset)):
+                pygame.draw.circle(s, edge, (rx, ry), rr)
+        # 箱体保持干净外观: 不再绘制内部弹药图标/标记。
+
+
+class Nail:
+    """钉子: 固定在关卡某一点的锚点。经过该点的装甲板/弹药架(连同其固定
+    连接组)被钉住不再坠落; 对BVVD无效(不碰撞/不支撑/不阻挡)。"""
+
+    def __init__(self, x, y):
+        self.x, self.y = float(x), float(y)
+
+    def draw(self, s):
+        x, y = round(self.x), round(self.y)
+        # 十字定位线
+        pygame.draw.line(s, (45, 48, 56), (x - 9, y), (x + 9, y), 2)
+        pygame.draw.line(s, (45, 48, 56), (x, y - 9), (x, y + 9), 2)
+        # 钉帽(浅灰圆+深色描边)
+        pygame.draw.circle(s, (210, 214, 224), (x, y), 5)
+        pygame.draw.circle(s, (45, 48, 56), (x, y), 5, 2)
+        pygame.draw.circle(s, (45, 48, 56), (x, y), 1)
 
 
 class Shell:
@@ -843,6 +1099,40 @@ class Shell:
 
 # ================= 关卡持久化(levels.json) =================
 LEVELS_PATH = os.path.join(BASE, "levels.json")
+SETTINGS_PATH = os.path.join(BASE, "settings.json")   # 主界面"设置"(成员组语音语种)
+
+
+def crew_langs():
+    """成员组语音语种列表: 扫 sound/crew/ 下的子文件夹, 按字母顺序排列(不写死)。
+    以后加语种只需在 sound/crew/ 下建文件夹放音频。"""
+    cdir = os.path.join(BASE, "sound", "crew")
+    if not os.path.isdir(cdir):
+        return []
+    return sorted(d for d in os.listdir(cdir)
+                  if os.path.isdir(os.path.join(cdir, d)))
+
+
+def load_settings():
+    """读 settings.json(不存在/损坏=默认值); 语种不在 crew_langs() 里回退第一个。"""
+    langs = crew_langs()
+    out = {"crew_lang": langs[0] if langs else ""}
+    if os.path.exists(SETTINGS_PATH):
+        try:
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("crew_lang") in langs:
+                out["crew_lang"] = data["crew_lang"]
+        except Exception:
+            pass
+    return out
+
+
+def save_settings(settings):
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
 
 
 def default_level():
@@ -864,16 +1154,20 @@ def default_level():
 
 def empty_level():
     return dict(name="新关卡", shots=NUM_SHOTS, shells=None, ammo=None,
-                magazine=[], bay=[], plates=[], pigs=[])
+                magazine=[], bay=[], plates=[], pigs=[], racks=[], nails=[])
 
 
 def load_levels():
-    """读 levels.json; 不存在则内置默认关卡。"""
+    """读 levels.json; 不存在则内置默认关卡。
+    旧存档兼容: 关卡缺 racks/nails 键时补空列表(弹药架/钉子功能上线前的存档)。"""
     if os.path.exists(LEVELS_PATH):
         try:
             with open(LEVELS_PATH, encoding="utf-8") as f:
                 data = json.load(f)
             if data.get("levels"):
+                for lv in data["levels"]:
+                    lv.setdefault("racks", [])
+                    lv.setdefault("nails", [])
                 return data["levels"]
         except Exception:
             pass
@@ -886,7 +1180,7 @@ def save_levels(levels):
 
 
 def spawn_level(level, sprites):
-    """关卡dict → (plates, pigs, ammo)。
+    """关卡dict → (plates, pigs, ammo, racks, nails)。
     关卡数据恒存900×600基准坐标; 生成时按RES_X/RES_Y平移到当前分辨率
     (地面线对齐), 元素大小1:1不变, 战场更宽时关卡居中。
     吸附型装甲(爆反)自动绑定宿主(接触的钢板/BVVD头): 宿主动随之动,
@@ -937,10 +1231,81 @@ def spawn_level(level, sprites):
             ammo[n] = ammo.get(n, 0) + 1
         else:
             ammo[n] = -1                    # 已删除弹种占位: 显示为0发且不可选
-    return plates, pigs, ammo
+    # 弹药架(独立于装甲/BVVD): 装药量charge_g(kg)滚轮分段步进;
+    # size=宽, size_h=高(长方形箱体; 旧档无size_h=正方形)
+    racks = [Rack(rk["cx"] + RES_X, rk["cy"] + RES_Y,
+                  rk.get("charge_g", 200.0), rk.get("size"), rk.get("size_h"))
+             for rk in (level.get("racks") or [])]
+    # 关卡初始与弹药架重叠的装甲板视为固定连接(同Plate.fixed_overlap口径)。
+    # 只记录在弹药架一侧: plates_fall 每帧也会按当前几何重算双向关系
+    # (plates_fall(plates, racks)), 保证板组与架组共享同一组关系。
+    for rk in racks:
+        for pl in plates:
+            if pl.ar.get("snap"):
+                continue
+            if _rack_squares_overlap(rk, pl):
+                rk.fixed_overlap.add(pl)
+    # 钉子: 固定在关卡某点的锚点(坐标同关卡基准系, 生成时平移)。
+    nails = [Nail(nl["x"] + RES_X, nl["y"] + RES_Y)
+             for nl in (level.get("nails") or [])]
+    return plates, pigs, ammo, racks, nails
 
 
 _LOGIC_MOUSE = [900.0, 300.0]   # 鼠标的逻辑坐标(step引导/悬停用; main每帧更新)
+
+
+def _play_effects_busy(g, banners=True):
+    """胜负判定前必须等完的演出/结算: 待殉爆计时(含连锁)、爆炸扇形
+    (含串联后股)、爆炸闪光、火花粒子、飘字; banners=True 时还包括
+    屏幕中央提示("摧毁单位"等, 让"任务完成/失败"等它渐隐完再出)。
+    成员组语音的触发不看banners(计算完就播, 不等提示消失)。"""
+    if any(rk.alive and rk.cookoff_timer is not None
+           for rk in g.get("racks", [])):
+        return True
+    return bool(g.get("jets") or g.get("booms") or g.get("parts")
+                or g.get("floats") or (banners and g.get("banners")))
+
+
+def _play_snapshot(g):
+    """记录本帧物理开始前各物体的位置(胜负闸门判断净位移用)。"""
+    snap = {}
+    for pl in g.get("plates", []):
+        if pl.alive and not pl.ar.get("snap"):
+            snap[id(pl)] = (pl.cx, pl.cy)
+    for rk in g.get("racks", []):
+        if rk.alive:
+            snap[id(rk)] = (rk.cx, rk.cy)
+    for p in g.get("pigs", []):
+        if p.alive:
+            snap[id(p)] = (p.x, p.y)
+    return snap
+
+
+def _play_bodies_moving(g, snap, eps=0.1):
+    """是否还有物体在坠落/滑动/被推挤: 用本帧净位移判定(不只看速度 —
+    贴着斜板静止的BVVD速度字段可能非零但位置不动; 托在弹药架上的BVVD
+    在physics里先下沉0.4再被_rack_fall托回, 净位移为0)。
+    eps=0.1px: 静摩擦自锁的BVVD贴斜板有≤0.06px/帧的贴合漂移(不算动),
+    真正滑动/坠落每帧≥0.36px(自由落体首帧0.4px)。"""
+    for pl in g.get("plates", []):
+        if not pl.alive or pl.ar.get("snap"):
+            continue
+        p0 = snap.get(id(pl))
+        if p0 is not None and (abs(pl.cx - p0[0]) > eps or abs(pl.cy - p0[1]) > eps):
+            return True
+    for rk in g.get("racks", []):
+        if not rk.alive:
+            continue
+        p0 = snap.get(id(rk))
+        if p0 is not None and (abs(rk.cx - p0[0]) > eps or abs(rk.cy - p0[1]) > eps):
+            return True
+    for p in g.get("pigs", []):
+        if not p.alive:
+            continue
+        p0 = snap.get(id(p))
+        if p0 is not None and (abs(p.x - p0[0]) > eps or abs(p.y - p0[1]) > eps):
+            return True
+    return False
 
 
 def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
@@ -948,7 +1313,11 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
                 explode, hit_plate, add_float, get_levels, set_lv):
     """play模式的物理更新与全部绘制(事件处理在main主循环里)。"""
     sh = g["shell"]
+    _snap0 = _play_snapshot(g)     # 本帧物理前位置: 胜负闸门判断净位移
+    _alive0 = {id(p) for p in g["pigs"] if p.alive}   # 本帧开始前存活的BVVD
     sh.step()
+    # 弹药箱待殉爆计时: 所有引爆来源统一先闪烁两次, 再产生真实爆炸。
+    _update_rack_cookoffs(g, add_float)
     # 穿板冷却(用户口径: 穿出不判定): 弹的当前位置还接触该板体(线段点距板
     # 轴 ≤ 半厚+余量)就持续冷却; 完全离开板体矩形才解除 → 出板侧绝不重复判定
     if sh.cd_plate is not None:
@@ -978,8 +1347,39 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
             explode(*boom_here, sh.d, boom_dir, jet_n=max(0, int(sh.d.get("jet_n", 1))))
             sh.state = "done"
     if sh.state == "fly":
+        # 记录本帧是否已经与装甲发生接触。即使弹体成功穿板，也不在同一帧
+        # 用穿板前的整段运动轨迹继续检测弹药架，避免出现隔着装甲直接命中
+        # 后方弹药架的情况；穿板后的弹体会在下一帧从装甲后方继续运动并检测。
+        plate_contacted = False
         for pl in g["plates"]:
-            if pl.alive and hit_plate(sh, pl, (sh.px, sh.py), (sh.x, sh.y)):
+            if not pl.alive:
+                continue
+            _before_x, _before_y = sh.x, sh.y
+            _before_state = sh.state
+            _before_cd = getattr(sh, "cd_plate", None)
+            consumed = hit_plate(sh, pl, (sh.px, sh.py), (sh.x, sh.y))
+            if consumed:
+                plate_contacted = True
+                break
+            if sh.state != _before_state or sh.x != _before_x or sh.y != _before_y or \
+               getattr(sh, "cd_plate", None) is not _before_cd:
+                plate_contacted = True
+        if sh.state == "fly" and not plate_contacted:
+            # ---- 弹药架命中(独立于装甲/BVVD): 两个游戏性系数判定 ----
+            # 本帧没有接触装甲时才允许直接检测弹药架; 穿板后下一帧可正常命中。
+            # 动能穿深与弹药架当前抗穿深比较; 未殉爆则扣除弹药架抗穿深并更新黄/红颜色。
+            # 爆炸射流剩余穿深>RACK_HE_TH(10)才殉爆; HE不足不扣值、不变色。
+            for rk in g.get("racks", []):
+                res = rk.hit(sh, (sh.px, sh.py), (sh.x, sh.y))
+                if res is None:
+                    continue
+                if res == "cookoff":
+                    sh.state = "done"
+                    _rack_cookoff(g, rk, add_float)  # 直接命中也先闪烁两次再殉爆
+                else:                          # blocked: 弹体被挡下消耗
+                    sh.state = "done"
+                    sparks_local(g, sh.x, sh.y, 6, (255, 170, 60))
+                    add_float("挡下!", sh.x, sh.y - 24, C_ORANGE)
                 break
         if sh.state == "fly":
             for p in g["pigs"]:
@@ -1060,7 +1460,9 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
             sh.state = "done"
 
     # ---- 装甲板先更新: BVVD随后读取的是本帧最新的板位姿/速度 ----
-    plates_fall(g["plates"])
+    # racks 传入: 与板初始重叠的弹药架并入板组一起求解(同Plate.fixed_overlap口径)
+    # nails 传入: 钉子落在组内任一板/架上 → 整组固定不动
+    plates_fall(g["plates"], g.get("racks"), g.get("nails"))
 
     # ---- BVVD坠落物理(含互砸判定) ----
     for p in g["pigs"]:
@@ -1069,14 +1471,42 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
     # ---- 吸附型装甲(爆反)跟随宿主: 宿主动随之动, 宿主亡随之消 ----
     era_follow(g["plates"], g["pigs"])
 
-    # 胜负与装填
+    # ---- 弹药架坠落(与装甲同款竖直刚体求解) + 碰撞殉爆 ----
+    # 受碰撞速度超过CRUSH_SPD(与BVVD受击砸死同款速度) → 殉爆
+    _rack_fall(g.get("racks", []), g, add_float, g.get("nails"))
+
+    # 本帧有BVVD阵亡(任何形式: 爆炸/压死/砸死/互砸/弹药架压死):
+    # 屏幕中央往上1/5处突然出现"摧毁单位"(白字红描边), 1.5秒后0.5秒渐隐
+    _dead_now = sum(1 for p in g["pigs"] if id(p) in _alive0 and not p.alive)
+    if _dead_now:
+        add_banner(g, "摧毁单位", KILL_BANNER_HOLD, KILL_BANNER_FADE, red_outline=True)
+
+    # 成员组语音(用户口径): 只要有BVVD阵亡, 过1秒后播放; 播放过程中再有阵亡
+    # 不叠加新一轮; 播放完之后又有阵亡才再播(阵亡发生在1秒等待期内不重置计时)
+    if g.get("_voice_left", 0) > 0:
+        g["_voice_left"] -= 1
+    if _dead_now and g.get("_voice_left", 0) <= 0 and g.get("_voice_timer") is None:
+        g["_voice_timer"] = CREW_VOICE_DELAY
+    if g.get("_voice_timer") is not None:
+        g["_voice_timer"] -= 1
+        if g["_voice_timer"] <= 0:
+            g["_voice_timer"] = None
+            if g.get("_voice_left", 0) <= 0:
+                g["_voice_left"] = play_crew_voice(
+                    g.get("_aud", {"ok": False}),
+                    g.get("crew_lang", "")) or 0
+
+    # 胜负与装填: 等弹体结束、爆炸/殉爆/飘字演完、坠落/滑动/推挤全部静止后再判胜负
     if not g["over"]:
+        settled = (sh.state != "fly" and not _play_effects_busy(g)
+                   and not _play_bodies_moving(g, _snap0))
         if not any(p.alive for p in g["pigs"]):
-            g["over"] = "win"
+            if settled:
+                g["over"] = "win"
         elif sh.state == "done":
             if any(v > 0 for v in g["ammo"].values()):
                 swap_shell()
-            else:
+            elif settled:
                 g["over"] = "lose"
 
     # ================= 绘制 =================
@@ -1102,6 +1532,9 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
         b.draw(screen)
 
     mx_, my_ = _LOGIC_MOUSE
+    # 弹药架绘制在最底层: 先画弹药架, 后画装甲与BVVD, 避免弹药架覆盖装甲。
+    for rk in g.get("racks", []):
+        rk.draw(screen)
     _hov_pl = None
     for pl in g["plates"]:
         # 悬停=鼠标在板体矩形内(只高亮一块, 用面板法向/长轴局部坐标判定)
@@ -1115,6 +1548,9 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
             _hov_pl = pl
     for p in g["pigs"]:
         p.draw(screen)
+    # 钉子画在最上层(压在板/架上, 一眼可见); 只钉装甲板/弹药架, 对BVVD无效
+    for nl in g.get("nails", []):
+        nl.draw(screen)
     if sh.state == "fly":
         sh.draw(screen)
     # 厚度标注(最上层, 鼠标右侧): 材质名+最终等效穿深(只显计算结果, 无过程)
@@ -1286,15 +1722,21 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
         screen.blit(small.render("(点击任意处关闭)", True, (150, 150, 150)),
                     (px, panel.bottom - 26))
 
-    # 胜负
+    # 屏幕中央提示("摧毁单位"等): 突然出现→停留→渐隐
+    _draw_banners(screen, g)
+
+    # 胜负: 屏幕中心往上1/3处(上下三分, 距顶1分), 白字不加粗无描边;
+    # 失败时换行用约1/2字号再写一行; 下部三个按钮(退出/重试本关/下一关)
     if g["over"]:
-        msg, color = (("胜利! BVVD被歼灭", (30, 140, 50)) if g["over"] == "win"
-                      else ("失败... 还有BVVD存活", C_RED))
-        t3 = big.render(msg, True, color)
-        screen.blit(t3, t3.get_rect(center=(W // 2, H // 2 - 40)))
-        hint = "按 N 进入下一关 · R 重打本关" if g["over"] == "win" else "按 R 重新开始 · ESC选关"
-        t4 = mid.render(hint, True, BLACK)
-        screen.blit(t4, t4.get_rect(center=(W // 2, H // 2 + 20)))
+        msg = "任务完成" if g["over"] == "win" else "任务失败"
+        t3 = banner_font().render(msg, True, WHITE)
+        _tb = t3.get_rect(center=(W // 2, H // 3))
+        screen.blit(t3, _tb)
+        if g["over"] == "lose":
+            t3b = banner_font(BANNER_FONT_SIZE // 2).render(
+                "胜败乃兵家常事，但是下一次我们会赢回来的", True, WHITE)
+            screen.blit(t3b, t3b.get_rect(midtop=(W // 2, _tb.bottom + 8)))
+        draw_end_btns(screen, g["over"], mid)
 
     # ---- 右下角BGM开关(音符, 常驻; 开关状态存g["bgm_on"]) ----
     draw_bgm_btn(screen, g.get("bgm_on", True))
@@ -1328,6 +1770,53 @@ def in_fan(dx, dy, a0, a1):
     return off <= span
 
 
+def _blast_can_reach_rack(g, x, y, qx, qy, max_range, d, base_dir):
+    """判断一次爆炸能否沿爆炸点→弹药架最近点的直线路径到达目标。
+    装甲判定与 fan_damage_g 的射流判定保持同一套规则:
+    普通装甲比较 boom_pen 与 eff_he(), 穿透后 rem=(rem-eff)/2;
+    爆反被爆炸射线碰到即截断。只检查爆心到目标之间的装甲。
+    """
+    dx, dy = qx - x, qy - y
+    dist = math.hypot(dx, dy)
+    if dist <= 1e-6:
+        return True
+    if dist > max_range:
+        return False
+
+    # 目标方向必须落在本次爆炸扇形内(全圆榴弹自然全部通过)。
+    a0d, a1d = d["boom_ang"]
+    span = a1d - a0d
+    if span < 359.9:
+        rel = (math.degrees(math.atan2(dy, dx) - base_dir) - a0d) % 360.0
+        if rel > span + 1e-6:
+            return False
+
+    rdx, rdy = dx / dist, dy / dist
+    hits = []
+    for pl in g["plates"]:
+        if not pl.alive:
+            continue
+        tt = ray_seg_len(x, y, rdx, rdy, dist, pl.p1, pl.p2)
+        if tt is not None:
+            hits.append((tt, pl))
+    hits.sort(key=lambda item: item[0])
+
+    rem = d.get("boom_pen") or 0.0
+    for _tt, pl in hits:
+        # 爆反沿用爆炸射线规则: 命中即启动并截断该方向。
+        if pl.arn == "爆反":
+            return False
+        eff = pl.eff_he()
+        if rem > eff:
+            rem = (rem - eff) / 2.0
+        else:
+            return False
+
+    # 关键: 不仅要穿过中间装甲, 到达弹药架时的剩余爆炸射流穿深
+    # 还必须严格大于弹药架殉爆阈值(10mm); 否则不能引燃弹药架。
+    return rem > RACK_HE_TH
+
+
 def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
     """统一爆炸判定(用户口径): 爆炸穿深×爆炸角度两个变量控制一切爆炸 —
     榴弹=0-360全圆, 射流=小角度扇, 全圆也只是36个小扇拼满, 显示与计算完全一致。
@@ -1349,6 +1838,18 @@ def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
     r = d["blast"]
     if r <= 0:
         r = BLAST_MIN_M * PX_PER_M      # 无装药破甲: 保底喷BLAST_MIN_M一圈
+
+    # 弹药箱连锁殉爆:
+    # 不再只按爆炸半径判定。必须存在一条从爆心到弹药架的有效爆炸路径，
+    # 中间装甲按与下方射流完全相同的 boom_pen / eff_he 穿深规则逐层计算；
+    # 穿不过的装甲或爆反会挡住后方弹药架。待殉爆标志防止重复排队。
+    for rack in g.get("racks", []):
+        if not rack.alive:
+            continue
+        qx, qy = rack.closest(x, y)
+        if _blast_can_reach_rack(g, x, y, qx, qy, r, d, base_dir):
+            _rack_cookoff(g, rack, add_float)
+
     a0d, a1d = d["boom_ang"]
     a0 = base_dir + math.radians(a0d)   # 始边
     full = (a1d - a0d) >= 359.9         # 0-360全圆
@@ -1489,11 +1990,18 @@ def _plate_rect_closest(pl, px, py):
 
 
 def _plate_corners(pl, dy=0.0):
-    """返回Plate真实旋转矩形四角; dy仅用于碰撞预测, 不修改对象。"""
-    a = math.radians(pl.ang)
+    """返回Plate真实旋转矩形四角; dy仅用于碰撞预测, 不修改对象。
+    弹药架长方形(无ang/ln/w)也走此函数: 视为0°旋转矩形, 长=size(宽) 宽=size_h(高)。"""
+    a = math.radians(getattr(pl, "ang", 0.0))
     ca, sa = math.cos(a), math.sin(a)
-    hx, hy = ca * pl.ln / 2, sa * pl.ln / 2
-    nx, ny = -sa * pl.w / 2, ca * pl.w / 2
+    ln = getattr(pl, "ln", None)
+    if ln is None:
+        ln = pl.size          # Rack: 长方形宽
+    w = getattr(pl, "w", None)
+    if w is None:
+        w = pl.size_h         # Rack: 长方形高
+    hx, hy = ca * ln / 2, sa * ln / 2
+    nx, ny = -sa * w / 2, ca * w / 2
     cx, cy = pl.cx, pl.cy + dy
     return ((cx - hx + nx, cy - hy + ny),
             (cx + hx + nx, cy + hy + ny),
@@ -1588,6 +2096,7 @@ def _sync_plate_segment(pl):
 def _plate_overlap_groups(live):
     """按关卡载入时记录的 fixed_overlap 关系, 求存活装甲的刚性连接组。
     某块板被摧毁后, 它不再连接两侧, 剩余板自动按仍存在的连接关系分组。
+    弹药架(Rack)也可作为组成员(关卡初始与板重叠的架, 同组一起坠落)。
     """
     unseen = set(live)
     groups = []
@@ -1598,7 +2107,8 @@ def _plate_overlap_groups(live):
         while stack:
             cur = stack.pop()
             for other in getattr(cur, "fixed_overlap", ()):
-                if other in unseen and other.alive and not other.ar.get("snap"):
+                if other in unseen and getattr(other, "alive", False) \
+                        and not (getattr(other, "ar", None) or {}).get("snap"):
                     unseen.remove(other)
                     group.append(other)
                     stack.append(other)
@@ -1629,20 +2139,103 @@ def _group_vertical_bounds(group):
     return min(pt[1] for pt in corners), max(pt[1] for pt in corners)
 
 
+def _member_area(m):
+    """组成员的"面积权重": 装甲板=ln×w(同材质密度相同, 质量随面积变化);
+    弹药架=自身质量(装药kg×10, 与 _group_mass 同口径)。"""
+    if isinstance(m, Rack):
+        return m.mass
+    return max(1.0, m.ln * m.w)
+
+
 def _group_mass(group):
-    """以装甲矩形面积近似质量; 同材质密度相同, 质量随体积(面积)变化。"""
-    return max(1.0, sum(max(1.0, pl.ln * pl.w) for pl in group))
+    """以装甲矩形面积近似质量; 同材质密度相同, 质量随体积(面积)变化。
+    弹药架用自身质量(装药kg×10), 不用面积。"""
+    return max(1.0, sum(_member_area(m) for m in group))
 
 
 def _translate_group_y(group, dy):
+    """竖直平移刚体组成员: 装甲板同步中心线端点; 弹药架方形无端点。"""
     if abs(dy) < 1e-10:
         return
-    for pl in group:
-        pl.cy += dy
-        _sync_plate_segment(pl)
+    for m in group:
+        m.cy += dy
+        if isinstance(m, Plate):
+            _sync_plate_segment(m)
 
 
-def plates_fall(plates):
+def _member_x_bounds(obj):
+    """返回物体当前几何的水平AABB; 供碰撞宽阶段筛掉不可能接触的远处对象。"""
+    if isinstance(obj, Rack):
+        half = obj.size / 2.0
+        return obj.cx - half, obj.cx + half
+    corners = _plate_corners(obj)
+    xs = [pt[0] for pt in corners]
+    return min(xs), max(xs)
+
+
+def _broadphase_group_pairs(records, members_key):
+    """按组水平AABB扫描, 只返回可能发生接触的组对。
+
+    物理求解器只沿Y轴修正位置, 因此组的水平范围在本帧内不变;
+    用一次排序+区间扫描替代每轮全量N²组对检测。
+    """
+    intervals = []
+    for i, rec in enumerate(records):
+        members = rec[members_key]
+        if not members:
+            continue
+        bounds = [_member_x_bounds(m) for m in members]
+        intervals.append((min(b[0] for b in bounds),
+                          max(b[1] for b in bounds), i))
+    intervals.sort(key=lambda item: item[0])
+    pairs = []
+    for pos, (left, right, i) in enumerate(intervals):
+        next_pos = pos + 1
+        while next_pos < len(intervals):
+            other_left, other_right, j = intervals[next_pos]
+            if other_left > right:
+                break
+            if other_right >= left:
+                pairs.append((min(i, j), max(i, j)))
+            next_pos += 1
+    return pairs
+
+
+def _nail_hits_plate(nl, pl):
+    """钉子是否落在装甲板矩形内(板局部坐标判定, 含半厚)。"""
+    a = math.radians(pl.ang)
+    ca, sa = math.cos(a), math.sin(a)
+    dx, dy = nl.x - pl.cx, nl.y - pl.cy
+    lx = dx * ca + dy * sa
+    ly = -dx * sa + dy * ca
+    return abs(lx) <= pl.ln / 2.0 and abs(ly) <= pl.w / 2.0
+
+
+def _nail_hits_rack(nl, rk):
+    """钉子是否落在弹药架长方形内。"""
+    return (abs(nl.x - rk.cx) <= rk.size / 2.0
+            and abs(nl.y - rk.cy) <= rk.size_h / 2.0)
+
+
+def _nail_hits_member(nl, m):
+    if isinstance(m, Rack):
+        return _nail_hits_rack(nl, m)
+    return _nail_hits_plate(nl, m)
+
+
+def _group_is_nailed(group, nails):
+    """组内任一成员被任一钉子钉住 → 整组固定(不坠落/不被推)。
+    钉子只对装甲板/弹药架起作用, 不参与BVVD的碰撞与支撑。"""
+    if not nails:
+        return False
+    for m in group:
+        for nl in nails:
+            if _nail_hits_member(nl, m):
+                return True
+    return False
+
+
+def plates_fall(plates, racks=None, nails=None):
     """二维场景的竖直刚体约束求解器(保留装甲角度, 暂不模拟转动自由度)。
 
     - 关卡初始重叠关系是固定连接; 存活成员组成刚性组, 组内相对位姿不变。
@@ -1650,8 +2243,33 @@ def plates_fall(plates):
     - 组与组之间按真实旋转矩形SAT检测接触, 以质量加权方式分摊穿透修正。
     - 地面作为静态约束; 多轮迭代求解堆叠接触, 不再把上方整组任意向上抬升。
     - 仅允许装甲组沿Y轴平移, 因此不引入未经验证的角速度/转动惯量行为。
+    - racks=关卡弹药架列表(可选): 与板初始重叠的架并入板组一起求解
+      (同Plate.fixed_overlap口径), 否则架由 _rack_fall 独立求解。
+    - nails=钉子列表(可选): 钉子落在组内任一板/架上 → 整组固定不动
+      (作为静态支撑体, 可被别的板/架压住/托住)。
     """
     live = [pl for pl in plates if pl.alive and not pl.ar.get("snap")]
+    if racks:
+        # 与板重叠的弹药架并入板的 fixed_overlap(双向), 让板组带上架。
+        # 装甲按水平AABB排序, 先筛掉横向不可能相交的板, 再做SAT精检。
+        plate_intervals = []
+        for pl in live:
+            pl_left, pl_right = _member_x_bounds(pl)
+            plate_intervals.append((pl_left, pl_right, pl))
+        plate_intervals.sort(key=lambda item: item[0])
+        for rk in racks:
+            if not rk.alive:
+                continue
+            rk_left, rk_right = rk.cx - rk.size / 2.0, rk.cx + rk.size / 2.0
+            for pl_left, pl_right, pl in plate_intervals:
+                if pl_left > rk_right:
+                    break
+                if pl_right < rk_left:
+                    continue
+                if _rack_squares_overlap(rk, pl):
+                    rk.fixed_overlap.add(pl)
+                    pl.fixed_overlap.add(rk)
+        live = live + [rk for rk in racks if rk.alive]
     for pl in plates:
         pl.frame_dy = 0.0
         pl.frame_ay = 0.0
@@ -1666,7 +2284,16 @@ def plates_fall(plates):
     # 连接组作为单一刚体积分。统一组内速度，消除历史帧遗留的组内速度差。
     for group in groups:
         mass = _group_mass(group)
-        vy0 = sum(getattr(pl, "vy", 0.0) * max(1.0, pl.ln * pl.w)
+        if _group_is_nailed(group, nails):
+            # 钉子固定: 整组静止(不积分重力/不被推), 作为静态支撑体参与接触。
+            for pl in group:
+                pl.vy = 0.0
+            top, bottom = _group_vertical_bounds(group)
+            records.append({"plates": group, "mass": mass, "vy": 0.0,
+                            "top": top, "bottom": bottom, "grounded": False,
+                            "nailed": True})
+            continue
+        vy0 = sum(getattr(pl, "vy", 0.0) * _member_area(pl)
                   for pl in group) / mass
         vy = max(-12.0, min(12.0, vy0 + PIG_G))
         _translate_group_y(group, vy)
@@ -1674,13 +2301,17 @@ def plates_fall(plates):
             pl.vy = vy
         top, bottom = _group_vertical_bounds(group)
         records.append({"plates": group, "mass": mass, "vy": vy,
-                        "top": top, "bottom": bottom, "grounded": False})
+                        "top": top, "bottom": bottom, "grounded": False,
+                        "nailed": False})
 
     # 迭代接触约束。每次修正只分摊给发生接触的两个刚体，
     # 不会像旧算法那样把某个上方结构整体按最大穿透量抬走。
+    candidate_pairs = _broadphase_group_pairs(records, "plates")
     for _iteration in range(10):
         # 地面约束先处理, 地面接触组视为静态支撑体。
         for rec in records:
+            if rec["nailed"]:
+                continue
             group = rec["plates"]
             top, bottom = _group_vertical_bounds(group)
             if bottom > GROUND:
@@ -1693,14 +2324,13 @@ def plates_fall(plates):
             rec["top"], rec["bottom"] = _group_vertical_bounds(group)
 
         # 组间接触按SAT接触法线筛选：只处理当前Y向自由度可解决的接触。
-        for i in range(len(records)):
-            for j in range(i + 1, len(records)):
+        for i, j in candidate_pairs:
                 a, b = records[i], records[j]
                 ga, gb = a["plates"], b["plates"]
                 contacts = []
                 for pa in ga:
                     for pb in gb:
-                        penetration, normal_y = _plate_vertical_contact(pa, pb)
+                        penetration, normal_y = _member_vertical_contact(pa, pb)
                         if penetration > 1e-5:
                             contacts.append((penetration, normal_y))
                 if not contacts:
@@ -1709,8 +2339,10 @@ def plates_fall(plates):
                 # normal从b指向a；屏幕坐标Y轴向下，normal_y>0表示a在下方。
                 penetration, normal_y = max(contacts, key=lambda item: item[0])
                 lower, upper = (a, b) if normal_y > 0.0 else (b, a)
-                lower_inv = 0.0 if lower["grounded"] else 1.0 / lower["mass"]
-                upper_inv = 0.0 if upper["grounded"] else 1.0 / upper["mass"]
+                lower_inv = 0.0 if (lower["grounded"] or lower["nailed"]) \
+                    else 1.0 / lower["mass"]
+                upper_inv = 0.0 if (upper["grounded"] or upper["nailed"]) \
+                    else 1.0 / upper["mass"]
                 inv_sum = lower_inv + upper_inv
                 if inv_sum <= 0.0:
                     continue
@@ -1732,6 +2364,12 @@ def plates_fall(plates):
     # 最终地面钳制与状态回写; 组内所有成员共享刚体速度。
     for rec in records:
         group = rec["plates"]
+        if rec["nailed"]:
+            for pl in group:
+                pl.vy = 0.0
+                pl.frame_dy = pl.cy - old_cy[id(pl)]
+                pl.frame_ay = pl.vy - old_vy[id(pl)]
+            continue
         top, bottom = _group_vertical_bounds(group)
         if bottom > GROUND:
             _translate_group_y(group, GROUND - bottom)
@@ -1767,6 +2405,477 @@ def era_follow(plates, pigs):
         dx, dy = math.cos(a) * pl.ln / 2, math.sin(a) * pl.ln / 2
         pl.p1 = (pl.cx - dx, pl.cy - dy)
         pl.p2 = (pl.cx + dx, pl.cy + dy)
+
+
+RACK_COOKOFF_MIN_FRAMES = 18  # 60 FPS下约0.30秒
+RACK_COOKOFF_MAX_FRAMES = 30  # 60 FPS下约0.50秒
+
+
+def _rack_cookoff(g, rk, add_float):
+    """将弹药架加入待殉爆状态: 随机等待0.30-0.50秒, 期间恰好红色闪烁两次。
+    初始被炮弹直接击中的弹药架、被爆炸波及的弹药架和碰撞殉爆均走此入口。"""
+    if not rk.alive or rk.cookoff_timer is not None:
+        return
+    delay = random.randint(RACK_COOKOFF_MIN_FRAMES, RACK_COOKOFF_MAX_FRAMES)
+    rk.cookoff_timer = delay
+    rk.cookoff_total = delay
+    rk.cookoff_elapsed = 0
+
+
+def _update_rack_cookoffs(g, add_float):
+    """逐帧推进弹药架殉爆引信; 真正爆炸时再触发下一轮连锁引燃。"""
+    for rk in g.get("racks", []):
+        if not rk.alive or rk.cookoff_timer is None:
+            continue
+        rk.cookoff_elapsed += 1
+        rk.cookoff_timer -= 1
+        if rk.cookoff_timer <= 0:
+            # 先标记死亡, 防止自身爆炸递归检测时再次引爆自己。
+            rk.alive = False
+            rk.cookoff_timer = None
+            # 弹药架殉爆使用与炮弹装药爆炸相同的 boom 音效。
+            # 这里直接调用 explode_g，因此需要在此处补播音效。
+            play_fx(g.get("_aud", {"ok": False}), "boom")
+            explode_g(g, add_float, rk.cx, rk.cy, rk.boom_d(), 0.0, jet_n=1)
+
+
+def _rack_vertical_contact(a, b, vertical_threshold=0.70):
+    """弹药架方形 vs 装甲旋转矩形的SAT最小穿透轴筛选竖直接触。
+    返回 (penetration, normal_y), 法线从b指向a(屏幕Y向下, normal_y>0=a在下方)。
+    与 _plate_vertical_contact 同款: 最小穿透轴偏水平时不做竖直修正。"""
+    pa, pb = a.corners(), _plate_corners(b)
+    min_overlap = float("inf")
+    min_axis = None
+    for poly in (pa, pb):
+        for i in range(4):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % 4]
+            ax, ay = -(y2 - y1), (x2 - x1)
+            length = math.hypot(ax, ay)
+            if length <= 1e-9:
+                continue
+            ax, ay = ax / length, ay / length
+            aproj = [x * ax + y * ay for x, y in pa]
+            bproj = [x * ax + y * ay for x, y in pb]
+            overlap = min(max(aproj), max(bproj)) - max(min(aproj), min(bproj))
+            if overlap <= 1e-7:
+                return 0.0, 0.0
+            if overlap < min_overlap:
+                min_overlap, min_axis = overlap, (ax, ay)
+    if min_axis is None:
+        return 0.0, 0.0
+    ax, ay = min_axis
+    if (a.cx - b.cx) * ax + (a.cy - b.cy) * ay < 0:
+        ax, ay = -ax, -ay
+    if abs(ay) < vertical_threshold:
+        return 0.0, 0.0
+    return min_overlap, ay
+
+
+def _rack_fall(racks, g=None, add_float=None, nails=None):
+    """弹药架坠落物理(与装甲同款竖直刚体求解) + 碰撞殉爆判定。
+    - 与装甲板: 关卡初始重叠=固定连接(同Plate.fixed_overlap); 否则按SAT最小
+      穿透轴分离(质量加权, 只解竖直方向), 可堆叠/可被砸;
+    - 与BVVD: 顶面托住BVVD(朝上法线), 侧面推开, 压到头顶1/3圆弧=压死;
+    - 受碰撞速度超过CRUSH_SPD(与BVVD受击砸死同款速度) → 殉爆;
+    - nails=钉子列表(可选, 缺省取g["nails"]): 钉子落在组内任一架上 → 整组固定。"""
+    if not racks:
+        return
+    live = [rk for rk in racks if rk.alive]
+    for rk in racks:
+        if rk.alive:
+            rk.frame_dy = 0.0
+            rk.frame_ay = 0.0
+            rk.grounded = False
+    if not live:
+        return
+    plates = g.get("plates", []) if g else []
+    pigs = g.get("pigs", []) if g else []
+    if nails is None:
+        nails = g.get("nails", []) if g else []
+    old_vy = {id(rk): rk.vy for rk in live}
+    old_cy = {id(rk): rk.cy for rk in live}
+
+    # 求解前快照: 记录每个架与所有板/架的接触(穿透+法线)和相对接近速度。
+    # 殉爆判定必须用求解前的数据 — 求解器会把穿透分离掉, 求解后再判
+    # 接触就消失了(高速砸架场景: 板12px/帧砸架, 求解后pen=0 → 漏判)。
+    # 注意: plates_fall 已在本帧先跑过(可能把板钳到地面并清零vy), 所以
+    # 相对速度不能只看当前vy — 用"本帧位移"兜底: 板从架上方下落穿入架体
+    # (板底越过架顶且板在动) 就是高速砸下, 位移/帧=冲击速度。
+    pre_contact = {}
+    # Rack↔Rack宽阶段: 按水平AABB排序, 只对横向重叠的箱体做SAT窄阶段。
+    rack_intervals = sorted(
+        ((rk.cx - rk.size / 2.0, rk.cx + rk.size / 2.0, rk) for rk in live),
+        key=lambda item: item[0])
+    for idx, (left, right, rk) in enumerate(rack_intervals):
+        next_idx = idx + 1
+        while next_idx < len(rack_intervals):
+            other_left, other_right, other = rack_intervals[next_idx]
+            if other_left > right:
+                break
+            pen, ny = _member_vertical_contact(rk, other)
+            if pen > 1e-5:
+                rel = abs(other.vy - rk.vy)
+                # normal从other指向rk; ny>0表示other在rk上方。
+                key = (id(rk), id(other)) if ny > 0.0 else (id(other), id(rk))
+                if rel > pre_contact.get(key, -1.0):
+                    pre_contact[key] = rel
+            next_idx += 1
+
+    # 装甲板也按水平AABB排序, 避免每个弹药架都与所有远处装甲做SAT。
+    plate_intervals = []
+    for pl in plates:
+        if not pl.alive or pl.ar.get("snap"):
+            continue
+        pl_left, pl_right = _member_x_bounds(pl)
+        plate_intervals.append((pl_left, pl_right, pl))
+    plate_intervals.sort(key=lambda item: item[0])
+    for rk in live:
+        rk_left, rk_right = rk.cx - rk.size / 2.0, rk.cx + rk.size / 2.0
+        for pl_left, pl_right, pl in plate_intervals:
+            if pl_left > rk_right:
+                break
+            if pl_right < rk_left:
+                continue
+            pen, ny = _member_vertical_contact(rk, pl)
+            if pen > 1e-5 and ny > 0.0:      # 板在架上方
+                rel = abs(pl.vy - rk.vy)
+                key = (id(rk), id(pl))
+                if key not in pre_contact or rel > pre_contact[key]:
+                    pre_contact[key] = rel
+            # 位移兜底: 板本帧从架上方下落(板在动且水平投影与架重叠) →
+            # 本帧位移即冲击速度。plates_fall 可能已把板钳到地面/架顶并
+            # 清零vy, 所以不能只看当前vy, 用 frame_dy(本帧实际位移)。
+            plate_dy = getattr(pl, "frame_dy", 0.0)
+            if plate_dy > 0.5 and \
+               abs(pl.cx - rk.cx) < (pl.ln + rk.size) / 2:
+                # (水平投影重叠判定用宽size; 高度不参与水平投影)
+                rel = max(abs(pl.vy - rk.vy), plate_dy)
+                key = (id(rk), id(pl))
+                if key not in pre_contact or rel > pre_contact[key]:
+                    pre_contact[key] = rel
+
+    fast_impact_racks = {key[0] for key, rel in pre_contact.items()
+                         if rel > CRUSH_SPD}
+
+    # 连接组(初始重叠的装甲板+弹药架)作为单一刚体积分, 组内速度统一。
+    # 注意: 所有板组都参与接触迭代(板是弹药架的支撑面), 但板组不受重力
+    # (重力由 plates_fall 独立求解), 只作为静态/动态支撑体。
+    rack_groups, plate_groups = _rack_groups(live, plates)
+    records = []
+    for group in rack_groups:
+        mass = sum(getattr(m, "mass", 1.0) for m in group)
+        if _group_is_nailed(group, nails):
+            # 钉子固定: 整组静止(不积分重力/不被推), 作为静态支撑体参与接触。
+            for m in group:
+                m.vy = 0.0
+            top, bottom = _group_vertical_bounds(group)
+            records.append({"members": group, "mass": mass, "vy": 0.0,
+                            "top": top, "bottom": bottom, "grounded": False,
+                            "static": False, "nailed": True})
+            continue
+        vy0 = sum(getattr(m, "vy", 0.0) * getattr(m, "mass", 1.0)
+                  for m in group) / mass
+        vy = max(-12.0, min(12.0, vy0 + PIG_G))
+        for m in group:
+            m.vy = vy
+        _translate_group_y(group, vy)
+        top, bottom = _group_vertical_bounds(group)
+        records.append({"members": group, "mass": mass, "vy": vy,
+                        "top": top, "bottom": bottom, "grounded": False,
+                        "static": False, "nailed": False})
+    for group in plate_groups:
+        mass = _group_mass(group)
+        top, bottom = _group_vertical_bounds(group)
+        records.append({"members": group, "mass": mass,
+                        "vy": getattr(group[0], "vy", 0.0),
+                        "top": top, "bottom": bottom, "grounded": False,
+                        "static": True, "nailed": _group_is_nailed(group, nails)})
+
+    # 迭代接触约束(与 plates_fall 同款): 地面→组间→BVVD支撑。
+    # 组间水平范围不随本求解器的Y向修正变化, 预先建立候选组对。
+    candidate_pairs = _broadphase_group_pairs(records, "members")
+    for _iteration in range(10):
+        # 地面约束: 接触地面的组视为静态支撑体。
+        for rec in records:
+            if rec["static"] or rec["nailed"]:
+                continue
+            bottom = _group_vertical_bounds(rec["members"])[1]
+            if bottom > GROUND:
+                _translate_group_y(rec["members"], GROUND - bottom)
+                rec["vy"] = min(0.0, rec["vy"])
+                rec["grounded"] = True
+            elif abs(bottom - GROUND) < 0.05 and rec["vy"] >= 0:
+                rec["vy"] = 0.0
+                rec["grounded"] = True
+            rec["top"], rec["bottom"] = _group_vertical_bounds(rec["members"])
+
+        # 组间接触(弹药架↔弹药架/弹药架↔装甲): SAT最小穿透轴, 质量加权分离。
+        # 静态板组不参与重力, 但作为支撑体参与接触(板组只被推, 不被抬);
+        # 双方都不可动(grounded/static)时, 修正全部由非static一方承担
+        # (架压在地上/板上 → 架被顶回; 架压在静态板上 → 架被顶回)。
+        for i, j in candidate_pairs:
+                a, b = records[i], records[j]
+                contacts = []
+                for ma in a["members"]:
+                    for mb in b["members"]:
+                        pen, ny = _member_vertical_contact(ma, mb)
+                        if pen > 1e-5:
+                            contacts.append((pen, ny))
+                if not contacts:
+                    continue
+                penetration, normal_y = max(contacts, key=lambda item: item[0])
+                lower, upper = (a, b) if normal_y > 0.0 else (b, a)
+                lower_inv = 0.0 if (lower["grounded"] or lower["static"]
+                                    or lower["nailed"]) \
+                    else 1.0 / lower["mass"]
+                upper_inv = 0.0 if (upper["grounded"] or upper["static"]
+                                    or upper["nailed"]) \
+                    else 1.0 / upper["mass"]
+                inv_sum = lower_inv + upper_inv
+                correction = penetration + 0.015
+                if inv_sum <= 0.0:
+                    # 双方都不可动: 非static/非nailed一方独自承担全部修正
+                    mover = None
+                    for rec in (lower, upper):
+                        if not rec["static"] and not rec["nailed"]:
+                            mover = rec
+                            break
+                    if mover is not None:
+                        if mover is lower:
+                            _translate_group_y(lower["members"], correction)
+                        else:
+                            _translate_group_y(upper["members"], -correction)
+                        rel = lower["vy"] - upper["vy"]
+                        if rel < 0.0:
+                            mover["vy"] = upper["vy"] if mover is lower \
+                                else lower["vy"]
+                else:
+                    _translate_group_y(lower["members"], correction * lower_inv / inv_sum)
+                    _translate_group_y(upper["members"], -correction * upper_inv / inv_sum)
+                    rel = lower["vy"] - upper["vy"]
+                    if rel < 0.0:
+                        impulse = -rel / inv_sum
+                        lower["vy"] += impulse * lower_inv
+                        upper["vy"] -= impulse * upper_inv
+                lower["top"], lower["bottom"] = _group_vertical_bounds(lower["members"])
+                upper["top"], upper["bottom"] = _group_vertical_bounds(upper["members"])
+
+        # BVVD支撑: 朝上顶面托住BVVD(消除穿透+法向速度), 不托举侧擦。
+        # 只对弹药架成员做支撑(板的支撑由 Pig.physics 自己处理, 板没有
+        # support() 方法; 板组在这里只是静态支撑体)。
+        for rec in records:
+            for p in pigs:
+                if not p.alive:
+                    continue
+                for m in rec["members"]:
+                    if not isinstance(m, Rack):
+                        continue
+                    s = m.support(p.x, p.y, p.r, tolerance=0.75)
+                    if s is None:
+                        continue
+                    qx, qy, nx, ny, dist, min_dist = s
+                    p.x = qx + nx * min_dist
+                    p.y = qy + ny * min_dist
+                    vn = p.vy - rec["vy"]
+                    if vn > 0.0:
+                        p.vy = rec["vy"]     # 只消除朝架内压的速度
+
+    # 最终地面钳制与状态回写; 组内成员共享刚体速度。
+    # 静态板组只回写vy(供BVVD接触计算), 不回写frame_dy/frame_ay(那是
+    # plates_fall 的职责, 避免重复覆盖)。
+    for rec in records:
+        group = rec["members"]
+        if rec["static"]:
+            for m in group:
+                m.vy = rec["vy"]
+            continue
+        if rec["nailed"]:
+            for m in group:
+                m.vy = 0.0
+                m.frame_dy = m.cy - old_cy[id(m)]
+                m.frame_ay = m.vy - old_vy[id(m)]
+            continue
+        bottom = _group_vertical_bounds(group)[1]
+        if bottom > GROUND:
+            _translate_group_y(group, GROUND - bottom)
+            rec["vy"] = min(0.0, rec["vy"])
+            rec["grounded"] = True
+        if rec["grounded"] and rec["vy"] > 0.0:
+            rec["vy"] = 0.0
+        for m in group:
+            m.vy = rec["vy"]
+            m.frame_dy = m.cy - old_cy[id(m)]
+            m.frame_ay = m.vy - old_vy[id(m)]
+
+    # ---- 殉爆判定: 受碰撞速度超过CRUSH_SPD(与BVVD受击砸死同款) ----
+    if g is None or add_float is None:
+        return
+    for rk in live:
+        if not rk.alive:
+            continue
+        # 1) 落地碰撞: 落地前瞬间速度超过阈值 → 殉爆(与BVVD砸地同款口径)。
+        #    用"落地前速度"=本帧积分前速度+重力增量(与BVVD砸地判定同款:
+        #    自由落体帧先 vy+=PIG_G 再判, 落地帧的冲击速度含重力增量);
+        #    不能用 old_vy(上一帧速度, 差一个重力步)或回写后的 vy(已钳到0)。
+        #    注意: grounded 标志在最终钳制阶段才置位, 这里直接按位置判断
+        #    (方形底边贴地=本帧落地)。
+        impact_vy = old_vy[id(rk)] + PIG_G
+        bottom = rk.cy + rk.size_h / 2
+        if (rk.grounded or bottom >= GROUND - 0.05) and impact_vy > CRUSH_SPD:
+            _rack_cookoff(g, rk, add_float)
+            continue
+        # 2) 被上方高速砸下: 求解前快照的相对接近速度超过阈值 → 殉爆
+        #    (用求解前数据: 求解器会把穿透分离掉, 求解后接触消失)
+        if id(rk) in fast_impact_racks:
+            _rack_cookoff(g, rk, add_float)
+        if not rk.alive:
+            continue
+        # 3) 压到BVVD头顶1/3圆弧 → 压死BVVD(与板压头同款)
+        for p in pigs:
+            if not p.alive:
+                continue
+            qx, qy = _rack_rect_closest(rk, p.x, p.y)
+            dx, dy = qx - p.x, qy - p.y
+            dist = math.hypot(dx, dy)
+            if dist > p.r + 0.75:
+                continue
+            if dist <= 1e-7 or dy / dist <= -0.5:
+                p.alive = False
+                add_float("压死!", p.x, p.y - 30, C_RED)
+
+
+def _member_vertical_contact(a, b):
+    """弹药架/装甲任意组合的竖直接触(统一分发到对应SAT实现)。
+    返回 (penetration, normal_y), 法线从b指向a(normal_y>0=a在下方)。
+    _rack_vertical_contact(x, y) 的法线从y指向x, 所以 b=弹药架时
+    调用 _rack_vertical_contact(b, a) 后要把法线取反, 否则上下判反。"""
+    if isinstance(a, Rack) and isinstance(b, Rack):
+        return _rack_vertical_contact(a, b)
+    if isinstance(a, Rack):
+        return _rack_vertical_contact(a, b)
+    if isinstance(b, Rack):
+        pen, ny = _rack_vertical_contact(b, a)
+        return pen, -ny
+    return _plate_vertical_contact(a, b)
+
+
+def _rack_groups(racks, plates):
+    """弹药架的刚体分组(与 plates_fall 的装甲组同口径):
+    - 每个弹药架自成一组; 关卡初始重叠的装甲板(rk.fixed_overlap,
+      同Plate.fixed_overlap)合并进同一组;
+    - 弹药架之间初始重叠也合并(同组=固定连接, 不互相挤开)。
+    返回 (rack_groups, plate_groups): 弹药架组参与弹药架侧接触迭代,
+    装甲组仍由 plates_fall 独立求解(板间接触不重复计算)。
+    注意: 板若已被并入某个架组(双向fixed_overlap), 不再单独成组 —
+    否则 plates_fall 会把它当独立板再积分一次, 与架组双重移动。"""
+    plate_groups = _plate_overlap_groups([pl for pl in plates if pl.alive])
+    group_of = {}
+    for grp in plate_groups:
+        for pl in grp:
+            group_of[id(pl)] = grp
+    rack_groups = []
+    for rk in racks:
+        grp = None
+        for pl in rk.fixed_overlap:
+            if pl.alive and not pl.ar.get("snap"):
+                grp = group_of.get(id(pl))
+                if grp is not None:
+                    break
+        if grp is None:
+            grp = []
+            rack_groups.append(grp)
+        grp.append(rk)
+    # 弹药架之间初始重叠 → 合并。
+    # 旧写法逐组扫描所有已合并组, 架子多时每帧接近O(N²)。
+    # 改为水平区间扫描 + 并查集, 只有横向可能重叠的架子才做矩形精检。
+    parent = list(range(len(rack_groups)))
+    rank = [0] * len(rack_groups)
+
+    def find_group(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union_group(a, b):
+        ra, rb = find_group(a), find_group(b)
+        if ra == rb:
+            return
+        if rank[ra] < rank[rb]:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        if rank[ra] == rank[rb]:
+            rank[ra] += 1
+
+    rack_owner = {}
+    rack_intervals = []
+    for gi, grp in enumerate(rack_groups):
+        for rk in grp:
+            if isinstance(rk, Rack):
+                rack_owner[id(rk)] = gi
+                half = rk.size / 2.0
+                rack_intervals.append((rk.cx - half, rk.cx + half, rk))
+    rack_intervals.sort(key=lambda item: item[0])
+    for pos, (left, right, rk) in enumerate(rack_intervals):
+        next_pos = pos + 1
+        while next_pos < len(rack_intervals):
+            other_left, other_right, other = rack_intervals[next_pos]
+            if other_left > right:
+                break
+            ga, gb = rack_owner[id(rk)], rack_owner[id(other)]
+            if ga != gb and _rack_squares_overlap(rk, other):
+                union_group(ga, gb)
+            next_pos += 1
+
+    merged_by_root = {}
+    for gi, grp in enumerate(rack_groups):
+        merged_by_root.setdefault(find_group(gi), []).extend(grp)
+    merged = list(merged_by_root.values())
+    # 已并入架组的板不再单独成组
+    rack_members = {id(m) for grp in merged for m in grp}
+    plate_groups = [grp for grp in plate_groups
+                    if not any(id(m) in rack_members for m in grp)]
+    return merged, plate_groups
+
+
+def _rack_squares_overlap(a, b):
+    """弹药架长方形 vs 任意对象重叠测试(接触边界不算穿透):
+    Rack↔Rack=AABB; Rack↔Plate=旋转矩形SAT(同_plates_overlap口径)。"""
+    hw = a.size / 2
+    hh = a.size_h / 2
+    if isinstance(b, Rack):
+        hw2 = b.size / 2
+        hh2 = b.size_h / 2
+        return (abs(a.cx - b.cx) < hw + hw2 - 1e-7
+                and abs(a.cy - b.cy) < hh + hh2 - 1e-7)
+    # Rack vs Plate: 复用_plates_overlap(只访问cx/cy/ln/w/ang, Rack全有)
+    return _plates_overlap(a, b)
+
+
+def _rack_rect_closest(rk, px, py):
+    """点到弹药架长方形(轴对齐)的最近点; 点在长方形内部时返回最近的边。"""
+    hw, hh = rk.size / 2, rk.size_h / 2
+    dx, dy = px - rk.cx, py - rk.cy
+    if abs(dx) <= hw and abs(dy) <= hh:
+        # 点在长方形内: 选最近的一条边, 避免最近点退化为点自身。
+        if hw - abs(dx) <= hh - abs(dy):
+            return (rk.cx + hw if dx >= 0 else rk.cx - hw, rk.cy)
+        return (rk.cx, rk.cy + hh if dy >= 0 else rk.cy - hh)
+    return (max(rk.cx - hw, min(rk.cx + hw, px)),
+            max(rk.cy - hh, min(rk.cy + hh, py)))
+
+
+def rack_point_hit(rk, px, py, pad=6.0):
+    """鼠标逻辑坐标是否点在弹药架长方形内(编辑器删除命中/悬停高亮共用)。
+    rk=关卡dict(带size/size_h或charge_g)或Rack对象。"""
+    if isinstance(rk, dict):
+        hw = (rk.get("size") or Rack._side(rk.get("charge_g", 200.0))) / 2
+        hh = (rk.get("size_h") or rk.get("size")
+              or Rack._side(rk.get("charge_g", 200.0))) / 2
+    else:
+        hw, hh = rk.size / 2, rk.size_h / 2
+    return abs(px - rk["cx"]) <= hw + pad and abs(py - rk["cy"]) <= hh + pad
 
 
 def spawn_jet_g(g, add_float, x0, y0, ang, d, pen_now=None, eff=0):
@@ -1867,8 +2976,8 @@ def hit_plate_g(g, sh, pl, seg_p0, seg_p1, explode, _sj=None, add_float=None):
     # ================ 2) 跳弹判定(转正判定融在等效厚度里) ================
     if rico_a is not None and ang_deg > rico_a:
         ricochet(sh, nx, ny)
-        sh.x = cx + nx * (pl.w / 2 + 14)
-        sh.y = cy + ny * (pl.w / 2 + 14)
+        sh.x = cx + sh.vx / (math.hypot(sh.vx, sh.vy) or 1) * (pl.w / 2 + 12)
+        sh.y = cy + sh.vy / (math.hypot(sh.vx, sh.vy) or 1) * (pl.w / 2 + 12)
         add_float("跳弹!", cx, cy - 24, C_BLUE)
         sparks_local(g, cx, cy, 6, (210, 225, 255))
         return False
@@ -1915,10 +3024,12 @@ def pierce_slow_k(pen_now, eff, chem=False):
 def init_audio():
     """音频初始化(缺失/失败静默跳过, 不影响游戏):
     BGM: sound/bgm-*.mp3|wav|ogg 按文件名字母顺序循环轮播(播完一首切下一首);
-    音效: sound/soundeffect/<name>.mp3|wav|ogg 按需触发(缺文件=不响)。
+    音效: sound/soundeffect/<name>.mp3|wav|ogg 按需触发(缺文件=不响);
+    成员组语音: sound/crew/<语种>/target*.mp3|wav|ogg 按语种收进 crew[语种] 列表,
+    每次BVVD阵亡随机播一条(新语种=在 sound/crew/ 下建同名文件夹即可)。
     事件→文件对照: 发射=launch · 爆炸/射流=boom · 击穿=penetrate ·
     未穿/跳弹=nonpen · BVVD阵亡=bvvdboom · 导弹推进=导弹飞行。"""
-    out = {"ok": False, "bgm": [], "fx": {}}
+    out = {"ok": False, "bgm": [], "fx": {}, "crew": {}}
     try:
         if pygame.mixer.get_init() is None:
             pygame.mixer.init()
@@ -1937,6 +3048,21 @@ def init_audio():
                         out["fx"][nm] = pygame.mixer.Sound(os.path.join(fdir, f))
                     except Exception:
                         pass
+        cdir = os.path.join(sdir, "crew")
+        if os.path.isdir(cdir):
+            for lang in sorted(os.listdir(cdir)):
+                ld = os.path.join(cdir, lang)
+                if not os.path.isdir(ld):
+                    continue
+                lst = []
+                for f in sorted(os.listdir(ld)):
+                    if f.lower().endswith((".mp3", ".wav", ".ogg")):
+                        try:
+                            lst.append(pygame.mixer.Sound(os.path.join(ld, f)))
+                        except Exception:
+                            pass
+                if lst:
+                    out["crew"][lang] = lst
         out["ok"] = True
     except Exception:
         pass
@@ -1949,6 +3075,71 @@ def play_fx(aud, name):
         snd = aud["fx"].get(name)
         if snd is not None:
             snd.play()
+
+
+def play_crew_voice(aud, lang):
+    """随机播一条成员组语音(sound/crew/<lang>/ 下的 target* 等音频);
+    返回该音频时长(帧@60fps), 无可用文件/音频未初始化=0(不播)。"""
+    if aud.get("ok"):
+        lst = aud.get("crew", {}).get(lang)
+        if lst:
+            snd = random.choice(lst)
+            snd.play()
+            return max(1, int(round(snd.get_length() * 60)))
+    return 0
+
+
+_BANNER_FONTS = {}
+
+
+def banner_font(size=None):
+    """屏幕中央提示用字体(常规体不加粗; 按字号懒加载缓存)。"""
+    if size is None:
+        size = BANNER_FONT_SIZE
+    if size not in _BANNER_FONTS:
+        f = None
+        for path in [os.path.join(BASE, "font", "msyh.ttc")] + [
+                os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", n)
+                for n in ("msyh.ttc", "simhei.ttf", "simsun.ttc")]:
+            if os.path.isfile(path):
+                try:
+                    f = pygame.font.Font(path, size)
+                    break
+                except pygame.error:
+                    continue
+        if f is None:
+            f = pygame.font.Font(None, size)
+        _BANNER_FONTS[size] = f
+    return _BANNER_FONTS[size]
+
+
+def add_banner(g, txt, hold, fade, red_outline=False):
+    """加一条屏幕中央提示: [文字, 已过帧数, 停留帧, 渐隐帧, 红描边]。"""
+    g.setdefault("banners", []).append([txt, 0, hold, fade, red_outline])
+
+
+def _draw_banners(screen, g):
+    """画屏幕中央提示并推进计时: 突然出现(全不透明), 停留hold帧后fade帧渐隐。
+    白字不加粗; red_outline=True=四周红色描边, 否则无描边。"""
+    bf = banner_font()
+    for bn in g.get("banners", [])[:]:
+        txt, age, hold, fade, red_outline = bn
+        bn[1] = age + 1
+        if age >= hold + fade:
+            g["banners"].remove(bn)
+            continue
+        alpha = 255 if age < hold else int(255 * (1.0 - (age - hold) / max(1, fade)))
+        alpha = max(0, min(255, alpha))
+        cy = H // 5 if red_outline else H // 6
+        if red_outline:
+            out = bf.render(txt, True, C_RED)
+            out.set_alpha(alpha)
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2),
+                           (-1, -1), (1, -1), (-1, 1), (1, 1)):
+                screen.blit(out, out.get_rect(center=(W // 2 + dx, cy + dy)))
+        t = bf.render(txt, True, WHITE)
+        t.set_alpha(alpha)
+        screen.blit(t, t.get_rect(center=(W // 2, cy)))
 
 
 def tick_bgm(aud, on=True):
@@ -1976,6 +3167,56 @@ def tick_bgm(aud, on=True):
 def bgm_btn():
     """右下角BGM开关按钮矩形(音符图标, 全模式常驻)。"""
     return pygame.Rect(W - 44, H - 44, 36, 36)
+
+
+def back_btn():
+    """左下角返回按钮矩形(全模式常驻, 相当于ESC)。"""
+    return pygame.Rect(10, H - 44, 76, 36)
+
+
+def _draw_exit_icon(screen, cx, cy, col=BLACK, k=1.0):
+    """退出箭头图标: 右侧门框(开口朝左) + 向左穿出的箭头。
+    返回按钮与结算"退出"按钮共用(不用文字: 默认字体没有中文字形会画成方框)。"""
+    w = max(2, int(round(3 * k)))
+    w2 = max(2, int(round(4 * k)))
+    pygame.draw.lines(screen, col, False,
+                      [(cx + 6 * k, cy - 10 * k), (cx + 15 * k, cy - 10 * k),
+                       (cx + 15 * k, cy + 10 * k), (cx + 6 * k, cy + 10 * k)], w)
+    pygame.draw.line(screen, col, (cx + 6 * k, cy), (cx - 15 * k, cy), w2)
+    pygame.draw.line(screen, col, (cx - 15 * k, cy), (cx - 5 * k, cy - 8 * k), w2)
+    pygame.draw.line(screen, col, (cx - 15 * k, cy), (cx - 5 * k, cy + 8 * k), w2)
+
+
+def draw_back_btn(screen):
+    """画左下角返回按钮(退出箭头图标)。"""
+    r = back_btn()
+    pygame.draw.rect(screen, (245, 245, 245), r, border_radius=8)
+    pygame.draw.rect(screen, BLACK, r, 2, border_radius=8)
+    _draw_exit_icon(screen, r.centerx, r.centery)
+
+
+def end_btn_rects(over):
+    """结算画面下部三个按钮: 退出 / 重试本关 / 下一关(下一关仅胜利时显示)。"""
+    if over == "win":
+        return [("退出", pygame.Rect(W // 2 - 250, H - 110, 150, 44)),
+                ("重试本关", pygame.Rect(W // 2 - 75, H - 110, 150, 44)),
+                ("下一关", pygame.Rect(W // 2 + 100, H - 110, 150, 44))]
+    return [("退出", pygame.Rect(W // 2 - 160, H - 110, 150, 44)),
+            ("重试本关", pygame.Rect(W // 2 + 10, H - 110, 150, 44))]
+
+
+def draw_end_btns(screen, over, mid):
+    """画结算画面下部按钮(退出=退出箭头图标 / 重试本关 / 下一关)。"""
+    cols = {"退出": (220, 220, 220), "重试本关": (250, 230, 120),
+            "下一关": (170, 230, 170)}
+    for txt, r in end_btn_rects(over):
+        pygame.draw.rect(screen, cols[txt], r, border_radius=10)
+        pygame.draw.rect(screen, BLACK, r, 3, border_radius=10)
+        if txt == "退出":
+            _draw_exit_icon(screen, r.centerx, r.centery, k=1.25)
+        else:
+            t = mid.render(txt, True, BLACK)
+            screen.blit(t, t.get_rect(center=r.center))
 
 
 def draw_bgm_btn(screen, on):
@@ -2084,14 +3325,16 @@ def main():
         DETAIL_TOP[d["name"]] = load_pic(ov, 120) if ov else load_pic(d["img"], 120)
 
     levels = load_levels()
+    settings = load_settings()     # 主界面"设置": 成员组语音语种(settings.json)
     cur_level = 0
-    mode = "menu"            # menu | select | play | edit
+    mode = "menu"            # menu | select | play | edit | settings
     sel = 0
     info_open = False
     ed = {"tool": "plate", "T": 100, "r": 18, "drag": None, "saved": 0, "arn": 0,
           "rename": None,          # rename=None非输入态, 字符串=改名输入缓冲
-          "ammo_open": False}      # 弹药设置面板开(左库点加/右舱点删)
-    g = {"bgm_on": True}     # BGM开关(右下角音符按钮)唯一状态源: handle_play画按钮也读它
+          "ammo_open": False,      # 弹药设置面板开(左库点加/右舱点删)
+          "charge_g": 200.0}       # 弹药架装药量(g): 滚轮分段步进(与装甲厚度同款策略)
+    g = {"bgm_on": True, "crew_lang": settings["crew_lang"]}   # BGM开关(右下角音符按钮)唯一状态源: handle_play画按钮也读它
     running = True
 
     # ---------- 布局矩形 ----------
@@ -2122,15 +3365,16 @@ def main():
         return pygame.Rect(W - 132, 8, 124, 124)
 
     def reset_level():
-        plates, pigs, ammo = spawn_level(levels[cur_level], SPRITES)
+        plates, pigs, ammo, racks, nails = spawn_level(levels[cur_level], SPRITES)
         # 选弹按本关弹舱重置: 上一关的sel若本关没有(或已被删/0发), 回到本关第一个可用弹
         nonlocal sel
         _have = [i for i, dd in enumerate(SHELLS) if ammo.get(dd["name"], 0) > 0]
         sel = _have[0] if _have else 0
-        g.update(plates=plates, pigs=pigs, ammo=ammo,
+        g.update(plates=plates, pigs=pigs, ammo=ammo, racks=racks, nails=nails,
                  shell=Shell(SHELLS[sel], SPRITES[SHELLS[sel]["img"]]),
                  over=None, booms=[], floats=[], jets=[], parts=[], aim=None,
-                 _aud=AUD)
+                 banners=[], _voice_timer=None, _voice_left=0,
+                 crew_lang=settings["crew_lang"], _aud=AUD)
 
     def open_select():
         """进入选关并自动滚到当前关卡所在页(关卡数无上限, 4列×2行/页)。"""
@@ -2212,6 +3456,9 @@ def main():
                 if mode == "menu":
                     if sc == pygame.KSCAN_RETURN or sc == pygame.KSCAN_SPACE:
                         open_select()
+                elif mode == "settings":
+                    if sc == pygame.KSCAN_ESCAPE:
+                        mode = "menu"
                 elif mode == "select":
                     if sc == pygame.KSCAN_ESCAPE:
                         mode = "menu"
@@ -2266,11 +3513,17 @@ def main():
                         lv = levels[ed.get("cur", 0)]
                         lv["plates"].clear()
                         lv["pigs"].clear()
+                        lv.setdefault("racks", []).clear()
+                        lv.setdefault("nails", []).clear()
                     elif sc == pygame.KSCAN_1:
                         ed["tool"] = "plate"
                     elif sc == pygame.KSCAN_2:
                         ed["tool"] = "pig"
                     elif sc == pygame.KSCAN_3:
+                        ed["tool"] = "rack"
+                    elif sc == pygame.KSCAN_4:
+                        ed["tool"] = "nail"
+                    elif sc == pygame.KSCAN_5:
                         ed["tool"] = "erase"
             elif e.type in (pygame.WINDOWRESIZED, pygame.WINDOWSIZECHANGED):
                 sync_window()            # 画面在绘制段按窗口尺寸等比缩放(全屏切换也走这里)
@@ -2335,6 +3588,11 @@ def main():
                         # 上滚且>=20 → +10; 上滚且<20 → +1; 下滚反之
                         d_ = 10 if ed["T"] >= 20 else 1
                         ed["T"] = max(1, ed["T"] + (d_ if e.y > 0 else -d_))
+                    elif ed["tool"] == "rack":
+                        # 装药量调节(与装甲厚度同款分段策略):
+                        # >1kg每1kg / >200g每100g / >20g每10g / <20g每1g
+                        d_ = Rack.step_g(ed["charge_g"])
+                        ed["charge_g"] = max(1.0, ed["charge_g"] + (d_ if e.y > 0 else -d_))
                     else:
                         ed["r"] = max(10, min(30, ed["r"] + (2 if e.y > 0 else -2)))
             elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
@@ -2345,6 +3603,23 @@ def main():
                     if not g["bgm_on"]:
                         pygame.mixer.music.stop()
                     continue
+                # 左下角返回按钮(全模式常驻, 相当于ESC)
+                if back_btn().collidepoint(pos):
+                    if mode == "select" or mode == "settings":
+                        mode = "menu"
+                    elif mode == "play":
+                        g["info_open"] = False
+                        open_select()
+                    elif mode == "edit":
+                        if ed.get("rename") is not None:
+                            ed["rename"] = None
+                            ed["ime"] = ""
+                            pygame.key.stop_text_input()
+                        elif ed.get("ammo_open"):
+                            ed["ammo_open"] = False
+                        else:
+                            mode = "menu"
+                    continue
                 if mode == "menu":
                     btns = g.get("_menu_btns", [])
                     if len(btns) > 1:
@@ -2353,6 +3628,29 @@ def main():
                         elif btns[1].collidepoint(pos):
                             mode = "edit"
                             ed.setdefault("cur", 0)
+                        elif len(btns) > 2 and btns[2].collidepoint(pos):
+                            mode = "settings"
+                            g["_set_dd"] = False
+                elif mode == "settings":
+                    _dd = g.get("_set_dd_rect")
+                    _opts = g.get("_set_opt_rects", {})
+                    if g.get("_set_dd"):
+                        hit = None
+                        for _li, _lr in _opts.items():
+                            if _lr.collidepoint(pos):
+                                hit = _li
+                                break
+                        if hit is not None:
+                            _langs = crew_langs()
+                            if hit < len(_langs):
+                                settings["crew_lang"] = _langs[hit]
+                                g["crew_lang"] = settings["crew_lang"]
+                                save_settings(settings)
+                        g["_set_dd"] = False
+                    elif _dd and _dd.collidepoint(pos):
+                        g["_set_dd"] = True
+                    else:
+                        g["_set_dd"] = False
                 elif mode == "select":
                     rects = g.get("_select_rects", {})
                     picked = None
@@ -2366,6 +3664,26 @@ def main():
                         mode = "play"
                         reset_level()
                 elif mode == "play":
+                    # 结算画面下部按钮: 退出 / 重试本关 / 下一关(仅胜利)
+                    if g.get("over"):
+                        _hit_end = None
+                        for _txt, _r in end_btn_rects(g["over"]):
+                            if _r.collidepoint(pos):
+                                _hit_end = _txt
+                                break
+                        if _hit_end == "退出":
+                            g["info_open"] = False
+                            open_select()
+                            continue
+                        elif _hit_end == "重试本关":
+                            g["info_open"] = False
+                            reset_level()
+                            continue
+                        elif _hit_end == "下一关":
+                            cur_level = (cur_level + 1) % len(levels)
+                            set_cur_level(cur_level)
+                            reset_level()
+                            continue
                     if g.get("info_open"):
                         g["info_open"] = False
                     elif big_rect().collidepoint(pos):
@@ -2444,7 +3762,8 @@ def main():
                     # 工具栏按钮(与绘制处 Rect(10+i*110, 80, 100, 28) 一致)
                     tool_hit = None
                     for i, (_, key) in enumerate([("1 装甲", "plate"), ("2 BVVD", "pig"),
-                                                  ("3 删除", "erase")]):
+                                                  ("3 弹药架", "rack"), ("4 钉子", "nail"),
+                                                  ("5 删除", "erase")]):
                         if pygame.Rect(10 + i * 110, 80, 100, 28).collidepoint(pos):
                             tool_hit = key
                             break
@@ -2506,20 +3825,40 @@ def main():
                                 lv = levels[ed.get("cur", 0)]
                                 lv["pigs"].append(dict(x=pos[0] - RES_X,
                                                        y=pos[1] - RES_Y, r=ed["r"]))
+                            elif ed["tool"] == "rack":
+                                # 弹药架: 拉斜对角放置(与装甲同款拖拽, 拖出方形)
+                                ed["drag"] = (pos[0] - RES_X, pos[1] - RES_Y,
+                                              pos[0] - RES_X, pos[1] - RES_Y)
+                            elif ed["tool"] == "nail":
+                                # 钉子: 点击放一个固定点(只钉装甲板/弹药架, 对BVVD无效)
+                                lv = levels[ed.get("cur", 0)]
+                                lv.setdefault("nails", []).append(
+                                    dict(x=pos[0] - RES_X, y=pos[1] - RES_Y))
                             elif ed["tool"] == "erase":
                                 lv = levels[ed.get("cur", 0)]
                                 # 删除命中: 鼠标→关卡坐标系再判
                                 epx, epy = pos[0] - RES_X, pos[1] - RES_Y
-                                for q in lv["pigs"][:]:
-                                    if math.dist((epx, epy),
-                                                 (q["x"], q.get("y", GROUND - q["r"] - RES_Y))) < q["r"] + 10:
-                                        lv["pigs"].remove(q)
+                                # 钉子优先(小目标, 压在板上时先删钉子)
+                                for nl in lv.get("nails", [])[:]:
+                                    if math.dist((epx, epy), (nl["x"], nl["y"])) <= 12:
+                                        lv["nails"].remove(nl)
                                         break
                                 else:
-                                    for p in lv["plates"][:]:
-                                        if plate_point_hit(p, epx, epy):
-                                            lv["plates"].remove(p)
+                                    for q in lv["pigs"][:]:
+                                        if math.dist((epx, epy),
+                                                     (q["x"], q.get("y", GROUND - q["r"] - RES_Y))) < q["r"] + 10:
+                                            lv["pigs"].remove(q)
                                             break
+                                    else:
+                                        for rk in lv.get("racks", [])[:]:
+                                            if rack_point_hit(rk, epx, epy):
+                                                lv["racks"].remove(rk)
+                                                break
+                                        else:
+                                            for p in lv["plates"][:]:
+                                                if plate_point_hit(p, epx, epy):
+                                                    lv["plates"].remove(p)
+                                                    break
             elif e.type == pygame.MOUSEMOTION:
                 if mode == "play":
                     b = g.get("shell")
@@ -2555,11 +3894,21 @@ def main():
                     ed["drag"] = None
                     if math.hypot(x1 - x0, y1 - y0) > 20:
                         lv = levels[ed.get("cur", 0)]
-                        lv["plates"].append(dict(cx=(x0 + x1) / 2, cy=(y0 + y1) / 2,
-                                                 ln=math.hypot(x1 - x0, y1 - y0) + 8,
-                                                 t=ed["T"],
-                                                 ang=math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180 - 180,
-                                                 arn=ARMOR_ORDER[ed.get("arn", 0)]))
+                        if ed["tool"] == "rack":
+                            # 弹药架: 起点-终点连线为对角线画长方形(宽=|dx|,高=|dy|),
+                            # 装药量仍由滚轮单独控制
+                            lv.setdefault("racks", []).append(
+                                dict(cx=round((x0 + x1) / 2, 1),
+                                     cy=round((y0 + y1) / 2, 1),
+                                     charge_g=ed["charge_g"],
+                                     size=round(abs(x1 - x0), 1),
+                                     size_h=round(abs(y1 - y0), 1)))
+                        else:
+                            lv["plates"].append(dict(cx=(x0 + x1) / 2, cy=(y0 + y1) / 2,
+                                                     ln=math.hypot(x1 - x0, y1 - y0) + 8,
+                                                     t=ed["T"],
+                                                     ang=math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180 - 180,
+                                                     arn=ARMOR_ORDER[ed.get("arn", 0)]))
 
         # ================= 模式更新与绘制 =================
         screen.fill(SKY)
@@ -2583,14 +3932,44 @@ def main():
             t1 = big.render("愤怒的3bm60", True, BLACK)
             screen.blit(t1, t1.get_rect(center=(W // 2, 170)))
             btns = [pygame.Rect(W // 2 - 130, 280, 260, 54),
-                    pygame.Rect(W // 2 - 130, 350, 260, 54)]
-            for r_, txt, col in zip(btns, ("开始作战", "关卡设计"),
-                                    (YELLOW, (170, 220, 250))):
+                    pygame.Rect(W // 2 - 130, 350, 260, 54),
+                    pygame.Rect(W // 2 - 130, 420, 260, 54)]
+            for r_, txt, col in zip(btns, ("开始作战", "关卡设计", "设置"),
+                                    (YELLOW, (170, 220, 250), (220, 220, 220))):
                 pygame.draw.rect(screen, col, r_, border_radius=10)
                 pygame.draw.rect(screen, BLACK, r_, 3, border_radius=10)
                 tt = mid.render(txt, True, BLACK)
                 screen.blit(tt, tt.get_rect(center=r_.center))
             g["_menu_btns"] = btns
+
+        elif mode == "settings":
+            t1 = big.render("设置", True, BLACK)
+            screen.blit(t1, t1.get_rect(center=(W // 2, 90)))
+            lbl = mid.render("成员组语音", True, BLACK)
+            screen.blit(lbl, (W // 2 - 200, 222))
+            _dd = pygame.Rect(W // 2 - 20, 214, 220, 40)
+            pygame.draw.rect(screen, PANEL, _dd, border_radius=6)
+            pygame.draw.rect(screen, BLACK, _dd, 2, border_radius=6)
+            _langs = crew_langs()
+            _cur = settings.get("crew_lang", _langs[0] if _langs else "")
+            screen.blit(mid.render(_cur, True, BLACK), (_dd.x + 12, _dd.y + 7))
+            # 下拉箭头
+            _ax, _ay = _dd.right - 22, _dd.centery
+            pygame.draw.polygon(screen, BLACK, [(_ax - 7, _ay - 4), (_ax + 7, _ay - 4),
+                                                (_ax, _ay + 5)])
+            g["_set_dd_rect"] = _dd
+            g["_set_opt_rects"] = {}
+            if g.get("_set_dd"):
+                _oy = _dd.bottom + 4
+                for _li, _lg in enumerate(_langs):
+                    _or = pygame.Rect(_dd.x, _oy + _li * 38, _dd.w, 36)
+                    pygame.draw.rect(screen, YELLOW if _lg == _cur else (245, 245, 245),
+                                     _or, border_radius=5)
+                    pygame.draw.rect(screen, BLACK, _or, 1, border_radius=5)
+                    screen.blit(font.render(_lg, True, BLACK), (_or.x + 12, _or.y + 8))
+                    g["_set_opt_rects"][_li] = _or
+            tip = small.render("ESC返回主菜单", True, (90, 90, 90))
+            screen.blit(tip, tip.get_rect(center=(W // 2, H - 30)))
 
         elif mode == "select":
             t1 = big.render("选择关卡", True, BLACK)
@@ -2635,6 +4014,11 @@ def main():
                 for gy in range(0, GROUND, 60):
                     pygame.draw.circle(screen, GRID, (gx, gy), 2)
             pygame.draw.rect(screen, BROWN, (0, GROUND, W, H - GROUND))
+            # 现有弹药架先画在最底层, 后续装甲与BVVD覆盖其上。
+            for rk in lv.get("racks", []):
+                Rack(rk["cx"] + RES_X, rk["cy"] + RES_Y,
+                     rk.get("charge_g", 200.0), rk.get("size"),
+                     rk.get("size_h")).draw(screen)
             # 现有板/BVVD(用游戏同款绘制; 关卡900坐标→屏幕平移+RES_X/RES_Y)
             tmp_plates = [Plate(p["cx"] + RES_X, p["cy"] + RES_Y, p["ln"], p["t"],
                                 p.get("ang", 0), p.get("arn", "轧压均质"), p.get("eq"))
@@ -2662,18 +4046,42 @@ def main():
                 ic = pygame.transform.smoothscale(BVVD_IMG, (int(q["r"] * 2.2),) * 2)
                 qy = (q["y"] + RES_Y) if q.get("y") is not None else GROUND - q["r"]
                 screen.blit(ic, ic.get_rect(center=(q["x"] + RES_X, qy)))
-            # 正在拖拽的板预览(拖拽坐标已存关卡系, 绘制时平移)
+            # 钉子画在板/BVVD之上(压在板上时可见); 删除工具下鼠标靠近的钉子高亮
+            for nl in lv.get("nails", []):
+                _nd = Nail(nl["x"] + RES_X, nl["y"] + RES_Y)
+                if ed["tool"] == "erase" and \
+                        math.dist((emx - RES_X, emy - RES_Y), (nl["x"], nl["y"])) <= 12:
+                    pygame.draw.circle(screen, C_HOVER,
+                                       (round(_nd.x), round(_nd.y)), 9, 2)
+                _nd.draw(screen)
+            # 正在拖拽的板/弹药架预览(拖拽坐标已存关卡系, 绘制时平移)
             if ed.get("drag") and len(ed["drag"]) == 4:
                 x0, y0, x1, y1 = ed["drag"]
                 sx0, sy0, sx1, sy1 = x0 + RES_X, y0 + RES_Y, x1 + RES_X, y1 + RES_Y
-                pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1), max(2, int(round(ed["T"] * MM2PX))))
-                pygame.draw.circle(screen, C_ORANGE, (sx0, sy0), 5)
-                ln = round(math.hypot(x1 - x0, y1 - y0))
-                ang = round(math.degrees(math.atan2(y1 - y0, x1 - x0)))
-                info = small.render(f"长{ln}px 厚{ed['T']}mm 角{ang}°", True, C_ORANGE)
-                screen.blit(info, (sx1 + 12, sy1 - 24))
+                if ed["tool"] == "rack":
+                    # 弹药架: 起点-终点连线为对角线画长方形(宽=|dx|,高=|dy|),
+                    # 同时画对角线参考线(装药量滚轮单独调)
+                    rw, rh = abs(x1 - x0), abs(y1 - y0)
+                    rx0, ry0 = min(sx0, sx1), min(sy0, sy1)
+                    pygame.draw.rect(screen, C_HOVER,
+                                     pygame.Rect(round(rx0), round(ry0),
+                                                 round(rw), round(rh)), 2)
+                    pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1), 2)
+                    pygame.draw.circle(screen, C_ORANGE, (round(sx0), round(sy0)), 4)
+                    pygame.draw.circle(screen, C_ORANGE, (round(sx1), round(sy1)), 4)
+                    info = small.render(
+                        f"装药{ed['charge_g']:g}g {rw:.0f}×{rh:.0f}px", True, C_ORANGE)
+                    screen.blit(info, (max(sx0, sx1) + 12, min(sy0, sy1) - 24))
+                else:
+                    pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1), max(2, int(round(ed["T"] * MM2PX))))
+                    pygame.draw.circle(screen, C_ORANGE, (sx0, sy0), 5)
+                    ln = round(math.hypot(x1 - x0, y1 - y0))
+                    ang = round(math.degrees(math.atan2(y1 - y0, x1 - x0)))
+                    info = small.render(f"长{ln}px 厚{ed['T']}mm 角{ang}°", True, C_ORANGE)
+                    screen.blit(info, (sx1 + 12, sy1 - 24))
             # 工具栏
-            tools = [("1 装甲", "plate"), ("2 BVVD", "pig"), ("3 删除", "erase")]
+            tools = [("1 装甲", "plate"), ("2 BVVD", "pig"), ("3 弹药架", "rack"),
+                     ("4 钉子", "nail"), ("5 删除", "erase")]
             for i, (txt, key) in enumerate(tools):
                 r_ = pygame.Rect(10 + i * 110, 80, 100, 28)
                 cur = ed["tool"] == key
@@ -2723,6 +4131,12 @@ def main():
                 prm = f"T={ed['T']}mm"
                 _pt = font.render(prm, True, BLACK)
                 screen.blit(_pt, _pt.get_rect(topright=(W - 10, 116)))
+            elif ed["tool"] == "rack":
+                prm = f"装药量={ed['charge_g']:g}g"
+                screen.blit(font.render(prm, True, BLACK), (10, 116))
+            elif ed["tool"] == "nail":
+                prm = "钉子: 点击放置 · 钉住经过该点的装甲/弹药架(对BVVD无效)"
+                screen.blit(font.render(prm, True, BLACK), (10, 116))
             else:
                 prm = f"BVVD半径 r={ed['r']}"
                 screen.blit(font.render(prm, True, BLACK), (10, 116))
@@ -2760,7 +4174,7 @@ def main():
             g["_ed_new"] = r_
             if ed["saved"] > 0:
                 ed["saved"] -= 1
-                screen.blit(mid.render("已保存 ✓", True, (30, 140, 50)), (W - 120, 12))
+                screen.blit(mid.render("已保存", True, (30, 140, 50)), (W - 120, 12))
             # 改名/删关/弹药按钮(第二行, 槽位行下方)
             _rb = pygame.Rect(10, 46, 56, 26)
             _db = pygame.Rect(72, 46, 56, 26)
@@ -2910,14 +4324,16 @@ def main():
                         round(_ib.w * _k), round(_ib.h * _k)))
                 screen.blit(small.render("输入新关卡名(最多6字) · 回车确认 · ESC取消", True, (90, 90, 90)),
                             (_ib.x, _ib.y + 40))
-            help1 = small.render("装甲工具: 点材质条选类型 · 装甲板类拖拽画 · 爆反点击贴附(贴装甲板/BVVD表面) · 1/2/3切工具", True, BLACK)
-            help2 = small.render("S 保存到levels.json · X 清空本关 · 点槽位切关 · 改名/删关按钮 · ESC返回", True, BLACK)
-            screen.blit(help1, (10, H - 52))
-            screen.blit(help2, (10, H - 28))
+            help1 = small.render("装甲工具: 点材质条选类型 · 装甲板类拖拽画 · 爆反点击贴附(贴装甲板/BVVD表面) · 1/2/3/4/5切工具", True, BLACK)
+            help2 = small.render("弹药架: 拉斜对角放置 · 滚轮调装药量 · 钉子: 点击放置(钉住经过该点的装甲/弹药架, 对BVVD无效) · S 保存 · X 清空 · ESC返回", True, BLACK)
+            screen.blit(help1, (96, H - 52))     # 让开左下角返回按钮
+            screen.blit(help2, (96, H - 28))
 
         # 右下角BGM音符开关(全模式常驻)
         if mode != "play":               # play模式在handle_play里已画(盖在胜负层上)
             draw_bgm_btn(screen, g.get("bgm_on", True))
+        # 左下角返回按钮(全模式常驻, 相当于ESC)
+        draw_back_btn(screen)
         # 逻辑画布900×600 → 窗口: 自由拖拽窗口大小, 画面等比缩放锁3:2比例
         if WIN_W == W and WIN_H == H:
             window.blit(screen, (0, 0))
