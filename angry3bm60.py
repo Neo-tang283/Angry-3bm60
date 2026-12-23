@@ -943,19 +943,19 @@ class Rack:
             flashing_red = (phase % 2 == 0)
             if flashing_red:
                 body = lid = (255, 0, 0)             # #FF0000
-                edge, ammo = (105, 0, 0), (255, 0, 0)
+                edge = (105, 0, 0)
             else:
                 body = self.damage_color or RACK_BODY
-                lid, edge, ammo = RACK_LID, RACK_EDGE, RACK_AMMO
+                lid, edge = RACK_LID, RACK_EDGE
         elif hover:
-            body, lid, edge, ammo = C_HOVER, C_HOVER, C_HOVER, C_ORANGE
+            body, lid, edge = C_HOVER, C_HOVER, C_HOVER
         elif self.damage_color is not None:
             body = self.damage_color
             # 顶盖比主体稍亮, 但保持用户指定的主体颜色。
             lid = tuple(min(255, int(c + (255 - c) * 0.16)) for c in body)
-            edge, ammo = RACK_EDGE, RACK_AMMO
+            edge = RACK_EDGE
         else:
-            body, lid, edge, ammo = RACK_BODY, RACK_LID, RACK_EDGE, RACK_AMMO
+            body, lid, edge = RACK_BODY, RACK_LID, RACK_EDGE
         # 箱体(上浅下深: 顶盖条+主体, 立体感)
         pygame.draw.rect(s, body, r)
         lid_h = max(3, int(self.size_h * 0.16))
@@ -3329,7 +3329,6 @@ def main():
     cur_level = 0
     mode = "menu"            # menu | select | play | edit | settings
     sel = 0
-    info_open = False
     ed = {"tool": "plate", "T": 100, "r": 18, "drag": None, "saved": 0, "arn": 0,
           "rename": None,          # rename=None非输入态, 字符串=改名输入缓冲
           "ammo_open": False,      # 弹药设置面板开(左库点加/右舱点删)
@@ -3350,7 +3349,6 @@ def main():
         vis = MINI_W // (MINI_BW + 6)          # 可视格数
         if n == 0:
             return [], 0
-        sel_i = lst.index(sel) if sel in lst else 0
         sel_i = lst.index(sel) if sel in lst else 0
         # 滚动偏移: 让选中弹在窗口中央(左右不足时贴边)
         lo = max(0, sel_i - vis // 2)
@@ -3449,10 +3447,10 @@ def main():
                     ed["rename"] += e.text
                 ed["ime"] = ""                 # 上屏后清组词缓冲
             elif e.type == pygame.KEYDOWN:
+                sc = e.scancode
                 if mode == "edit" and ed.get("rename") is not None and \
                         sc == pygame.KSCAN_ESCAPE:
                     ed["ime"] = ""
-                sc = e.scancode
                 if mode == "menu":
                     if sc == pygame.KSCAN_RETURN or sc == pygame.KSCAN_SPACE:
                         open_select()
@@ -4073,7 +4071,9 @@ def main():
                         f"装药{ed['charge_g']:g}g {rw:.0f}×{rh:.0f}px", True, C_ORANGE)
                     screen.blit(info, (max(sx0, sx1) + 12, min(sy0, sy1) - 24))
                 else:
-                    pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1), max(2, int(round(ed["T"] * MM2PX))))
+                    pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1),
+                                     max(2, int(round(plate_disp_w(
+                                         dict(t=ed["T"], arn=ARMOR_ORDER[ed.get("arn", 0)]))))))
                     pygame.draw.circle(screen, C_ORANGE, (sx0, sy0), 5)
                     ln = round(math.hypot(x1 - x0, y1 - y0))
                     ang = round(math.degrees(math.atan2(y1 - y0, x1 - x0)))
@@ -4355,6 +4355,17 @@ def main():
 
 
 
+def plate_disp_w(p):
+    """关卡板dict的显示/碰撞厚度(px): 与Plate.__init__同口径 —
+    倍率型 = t×mul, *固定型 = 固定mm; 再×MM2PX。"""
+    ar = ARMORS.get(p.get("arn", "轧压均质"), ARMORS["轧压均质"])
+    if ar["mul_fixed"] is not None:
+        disp_mm = ar["mul_fixed"]
+    else:
+        disp_mm = p.get("t", 0) * ar["mul"]
+    return max(2.0, disp_mm * MM2PX)
+
+
 def plate_point_hit(p, px, py, pad=6.0):
     """鼠标逻辑坐标是否点在关卡板dict的板体矩形内(旋转AABB, 板局部坐标判定)。
     悬停高亮与删除命中共用此判定, 保证点哪块高亮哪块、删哪块。"""
@@ -4363,7 +4374,7 @@ def plate_point_hit(p, px, py, pad=6.0):
     dx, dy = px - p["cx"], py - p["cy"]
     lx = dx * ca + dy * sa          # 板局部: 沿长轴
     ly = -dx * sa + dy * ca         # 板局部: 沿法向(厚)
-    w = max(2.0, p["t"] * MM2PX)             # 与Plate.w同款(mm×换算系数)
+    w = plate_disp_w(p)             # 与Plate.w同款(含倍率/固定厚)
     return abs(lx) <= p["ln"] / 2 + pad and abs(ly) <= w / 2 + pad
 
 
@@ -4423,7 +4434,7 @@ def era_snap(pos, plates, pigs, arn="爆反", T=None):   # T=滚轮等效厚度,
             side = (ox * ca + oy * sa) * 0 + (-ox * sa + oy * ca)   # 局部法向分量
             off = 1 if side > 0 else -1
             nrm = (-sa, ca)
-            host_hw = max(2.0, p.get("t", 0) * MM2PX) / 2.0   # 宿主板半厚(px)
+            host_hw = plate_disp_w(p) / 2.0                   # 宿主板半厚(px, 与Plate.w同口径)
             era_hw = ERA_BODY_MM * MM2PX / 2.0                # 爆反块体半厚(px)
             bx, by = cxp + nrm[0] * off * (host_hw + era_hw), \
                 cyp + nrm[1] * off * (host_hw + era_hw)
