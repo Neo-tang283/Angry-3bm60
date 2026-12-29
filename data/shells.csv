@@ -1,0 +1,103 @@
+﻿"# 愤怒的小鸟·BVVD歼灭战 弹种数据表 (UTF-8 带 BOM, 记事本/Excel 打开不乱码)"
+# Angry 3bm60 shell data table (UTF-8 with BOM; opens cleanly in Notepad/Excel)
+# 单位: 真实世界单位; 游戏内换算系数见 angry3bm60.py 顶部
+# Units: real-world units; in-game conversion factors are at the top of angry3bm60.py.
+"# 每行一种弹, 字段用逗号分隔; # 开头为注释行; 空值填 NULL"
+"# One shell per row, comma-separated; lines starting with # are comments; empty values are NULL."
+# trait 和 intro 已移至同目录 shells_intro.csv (按炮弹名映射; intro: en/zh/ru 每格用 | 分行; trait: trait_en/trait_zh/trait_ru)
+# trait and intro have moved to shells_intro.csv in this folder (keyed by shell name; intro: en/zh/ru with | line separators; trait: trait_en/trait_zh/trait_ru).
+# 字段说明 / Field descriptions:
+"#   name      炮弹名称(唯一主键, 如 3BM25 这种真实弹药名, SHELL_DICT 按此读取);"
+"#             Shell name (unique key, a real ammunition name such as 3BM25; SHELL_DICT is keyed by it)."
+"#             同名弹不同口径用括号区分, 如 PzGr 40 (88)"
+"#             Different calibres of the same shell use parentheses, e.g. PzGr 40 (88)."
+#   type      炮弹种类(APFSDS/APHE/HE/HEAT/ATGM/ATGM-T攻顶/HESH/SAP/APCR/APDS/APC/APHEBC…)
+#             Shell type (APFSDS/APHE/HE/HEAT/ATGM/ATGM-T top-attack/HESH/SAP/APCR/APDS/APC/APHEBC…).
+"#             决定弹丸命中行为类别; ATGM-T=攻顶导弹(再次点击向下射流), 普通ATGM无攻顶"
+#             Controls hit behaviour; ATGM-T is a top-attack missile (click again for the downward jet); normal ATGM has no top attack.
+#   img       图标文件名(放 pic 文件夹)。图片都按“炮口朝上”绘制
+#             Icon filename in pic/. All images are drawn muzzle-up.
+#             发射时按速度矢量旋转。带“=”的图是说明层专用图
+#             Rotated to the velocity vector in flight. Images with “=” are UI-only illustrations.
+#   v0        出膛速度(m/s)
+#             Muzzle velocity (m/s).
+"#   pen       动能穿深(mm, 垂直均质钢; 总穿深一定, 每穿一层板扣其实际等效厚度)"
+"#             Kinetic penetration (mm, vertical RHA; total penetration is fixed; each plate subtracts its effective thickness)."
+#   fill      装药量(kg; 纯动能填 NULL)
+#             Explosive filler (kg; use NULL for purely kinetic rounds).
+#   mass      弹头质量(kg; 影响存速与弹道沉重感)
+#             Projectile mass (kg; affects velocity retention and felt ballistic drop).
+"#   jet_pen   爆炸穿深(mm): 所有炮弹统一填此栏; 榴弹/碎甲填爆炸威力, 破甲填静破甲, 装药穿甲内爆填小威力, 纯动能填 NULL"
+"#             Explosive penetration (mm): used by every shell; HE/HESH use blast power, HEAT uses static penetration,"
+"#             APHE internal blast uses a small value, purely kinetic rounds use NULL. It is one shared variable."
+#   rico      强制跳弹角(度): 入射角超过此值必然跳弹; 灵敏度≤1mm的瞬发引信弹永不跳弹(化学能可不填)
+#             Forced ricochet angle (degrees): impact angles above it always ricochet; instant-fuze shells with sensitivity ≤1 mm never ricochet (chemical rounds may leave it empty).
+"#   normalize 转正角(度): 命中斜甲时弹轴朝装甲法线方向转正多少度; 正=利于穿甲, 负=不利(APCR钝头反而压角)"
+"#             Normalization (degrees): how far the shell axis turns toward the armour normal on sloped armour; positive favours penetration, negative is unfavourable (blunt APCR heads reduce the angle)."
+"#   boom_ang 爆炸扇形角(度): 装药起爆的伤害范围。0°=接触点装甲法线(穿出侧), 顺时针展开;"
+"#             榴弹/内爆=0-360(全圆), HESH=-90-90(半圆), 金属射流=-10-10(窄扇), 纯动能填 NULL。"
+"#             带*前缀=改用水平向右为0°(不随装甲法线旋转), 如攻顶导弹 *75-105(向下扇)。"
+"#             Blast arc (degrees): damage sector from detonation. 0° is the contact armour normal (exit side), clockwise."
+"#             HE/internal blast = 0-360 (full circle), HESH = -90-90 (half circle), shaped-charge jet = -10-10 (narrow sector), purely kinetic = NULL."
+"#             A leading * uses horizontal right as 0° instead (not rotated with the armour normal), e.g. top-attack *75-105 (downward arc)."
+#             爆炸半径∝装药量立方根: r = 4m × 装药kg^(1/3) (封顶8m)
+#             Blast radius scales with the cube root of filler: r = 4 m × filler_kg^(1/3) (capped at 8 m).
+"#   fuze_mm   引信灵敏度(mm): 撞上“不小于此厚度”的板引信才打火; 板更薄则引信不打火, 弹体穿过继续飞。榴弹/破甲=0 瞬发。纯动能填 NULL"
+#             Fuze sensitivity (mm): the fuze fires when hitting a plate at least this thick; thinner plates do not trigger it and the shell passes through. HE/HEAT = 0 (instant). Purely kinetic = NULL.
+#   jet_n     爆炸次数: 引信触发后爆炸判定循环几遍(0=不爆/1=一次/2=串联/3=三连); 串联=前股判完再算后股
+#             Number of detonations: how many times the blast judgement runs after the fuze triggers (0=none/1=once/2=tandem/3=triple); tandem means each jet is resolved after the previous one.
+name,type,img,v0,pen,fill,mass,jet_pen,rico,normalize,fuze_mm,jet_n,boom_ang
+3OF45,HE,He frag tank.png,810,NULL,7.65,43.56,63.1,81,0,0.1,NULL,0-360
+PzGr 40 (37),APCR,Apcr tank.png,980,73,NULL,0.37,NULL,72,-2,NULL,NULL,NULL
+Pzgr 34(t),APC,Apc tank.png,675,51,0.013,0.85,2.4,71,4,9,NULL,0-360
+9M117M1,ATGM,Atgm tandem.png,370,NULL,3,18.8,750,90,0,0.01,2,-10-10
+9M120-1,ATGM,Atgm tandem.png,550,NULL,2.82,33.5,800,90,0,0.01,2,-10-10
+BR-240SP,APBC,Apbc tank.png,757,70,NULL,1.43,NULL,65,0,NULL,NULL,NULL
+BR-240,APHEBC,Aphebc tank.png,760,67,0.019,1.43,2.5,71,4,9,NULL,0-360
+9M133,ATGM,Atgm tandem.png,320,NULL,4,26,1200,90,0,0.01,2,-10-10
+BR-471,APHE,Aphe tank.png,795,201,0.16,25,5.5,65,0,19,NULL,0-360
+BR-471D,APCBC,Apcbc tank.png,800,227,0.125,25,4.9,71,4,19,NULL,0-360
+3M7,ATGM,Atgm.png,224,NULL,2.52,54,500,90,0,0.1,NULL,-10-10
+M829A3,APFSDS,Apdsfs tank.png,1555,632,NULL,6.5,NULL,81,0,NULL,NULL,NULL
+M62 shell,APCBC,Apcbc tank.png,792,146,0.065,7,3.2,71,4,14,NULL,0-360
+M93 shot,APCR,Apcr tank.png,1036,186,NULL,4.24,NULL,72,-2,NULL,NULL,NULL
+M79 shot,AP,Ap tank.png,792,132,NULL,6.8,NULL,65,0,NULL,NULL,NULL
+M456,HEAT-FS,Heat fs tank.png,1174,NULL,0.97,10.5,400,77,0,0.1,NULL,-10-10
+M392A2,APDS,Apds tank.png,1478,347,NULL,4,NULL,80,0,NULL,NULL,NULL
+M107,HE,He frag tank.png,684,NULL,6.98,43.1,61.1,81,0,0.1,NULL,0-360
+PzGr 40,APCR,Apcr tank.png,1180,126,NULL,0.9,NULL,72,-2,NULL,NULL,NULL
+PzGr 39,APC,Apc tank.png,835,101,0.017,2.05,2.5,71,4,9,NULL,0-360
+M830,HEAT-FS,Heat fs tank.png,1140,NULL,1.64,13.1,480,77,0,0.1,NULL,-10-10
+M774,APFSDS,Apdsfs tank.png,1509,371,NULL,3.4,NULL,81,0,NULL,NULL,NULL
+M735,APFSDS,Apdsfs tank.png,1501,291,NULL,3.72,NULL,81,0,NULL,NULL,NULL
+M51B1 shot,APCBC,Apcbc tank.png,870,83,NULL,0.87,NULL,71,4,NULL,NULL,NULL
+M74 shot,AP,Ap tank.png,870,74,NULL,0.87,NULL,65,0,NULL,NULL,NULL
+M61 shot,APCBC,Apcbc tank.png,618,102,0.065,6.79,3.2,71,4,14,NULL,0-360
+M72 shot,AP,Ap tank.png,619,88,NULL,6.3,NULL,65,0,NULL,NULL,NULL
+PzGr 39/42,APCBC,Apcbc tank.png,935,188,0.017,6.8,2.5,71,4,14,NULL,0-360
+BR-412D,APCBC,Apcbc tank.png,887,236,0.065,15.88,4,71,4,19,NULL,0-360
+BR-271K,APHE,Aphe tank.png,990,140,0.018,3.14,2.5,65,0,9,NULL,0-360
+BR-271,APHEBC,Aphebc tank.png,990,142,0.014,3.14,2.3,71,4,9,NULL,0-360
+BR-365K,APHE,Aphe tank.png,792,143,0.05,9.2,3.5,65,0,14,NULL,0-360
+3BM25,APFSDS,Apdsfs tank.png,1430,330,NULL,3.4,NULL,80,0,NULL,NULL,NULL
+3BM-8,APDS,Apds tank.png,1415,332,NULL,4.13,NULL,80,0,NULL,NULL,NULL
+T152,HESH,Hesh tank.png,563,NULL,11.7,31.98,203,80,0,4,NULL,-90-90
+3BM42,APFSDS,Apdsfs tank.png,1700,454,NULL,4.85,NULL,81,0,NULL,NULL,NULL
+3BM60,APFSDS,Apdsfs tank.png,1660,578,NULL,5.12,NULL,81,0,NULL,NULL,NULL
+Type-83 APDS (105),APFSDS,Apdsfs tank.png,1455,336,NULL,4.2,NULL,81,0,NULL,NULL,NULL
+Type 1985-I APFSDS,APFSDS,Apdsfs tank.png,1730,465,NULL,4.02,NULL,81,0,NULL,NULL,NULL
+DTC10-125,APFSDS,Apdsfs tank.png,1770,575,NULL,4.85,NULL,81,0,NULL,NULL,NULL
+DM12,HEAT-FS,Heat fs tank.png,1174,NULL,0.97,10.5,400,77,0,0.1,NULL,-10-10
+DM13,APDS,Apds tank.png,1478,347,NULL,4,NULL,80,0,NULL,NULL,NULL
+DM33,APFSDS,Apdsfs tank.png,1640,480,NULL,4.3,NULL,81,0,NULL,NULL,NULL
+DM53,APFSDS,Apdsfs tank.png,1750,650,NULL,5,NULL,81,0,NULL,NULL,NULL
+DM43,APFSDS,Apdsfs tank.png,1750,562,NULL,4,NULL,81,0,NULL,NULL,NULL
+PzGr 40/42,APCR,Apcr tank.png,1120,224,NULL,4.75,NULL,72,-2,NULL,NULL,NULL
+PzGr 40 (88),APCR,Apcr tank.png,930,207,NULL,7.3,NULL,72,-2,NULL,NULL,NULL
+PzGr 39 (88),APCBC,Apcbc tank.png,773,162,0.064,10.2,4.1,71,4,14,NULL,0-360
+PzGr 40/43,APCR,Apcr tank.png,1130,273,NULL,7.3,NULL,72,-2,NULL,NULL,NULL
+PzGr 39/43,APCBC,Apcbc tank.png,1000,234,0.064,10.16,4.1,71,4,14,NULL,0-360
+MILAN,ATGM,Atgm.png,200,NULL,1.4,6.7,530,90,0,0.1,NULL,-10-10
+TOW-2A,ATGM,Atgm tandem.png,329,NULL,3.2,22.63,800,90,0,0.01,2,-10-10
+TOW-2,ATGM,Atgm.png,329,NULL,3.13,21.45,800,90,0,0.1,NULL,-10-10
+TOW-2B,ATGM-T,Atgm=Atgm top attack.png,309,NULL,2.4,22.59,100,90,0,0.1,NULL,*75-105

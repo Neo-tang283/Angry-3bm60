@@ -1,8 +1,9 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """愤怒的3bm60 (angry3bm60)
 装甲 = 可旋转长方形(中心+长度+厚度+倾角, 严格矩形绘制)
 关卡模式 = 选关 → 逐关作战(胜利按N进下一关) ; 关卡设计模式 = 拖拽画板/放置BVVD, 存 levels.json
-弹种数据 = shells.csv (真实单位): name,type,img,v0,pen,fill,mass,jet_pen,rico,normalize
+弹种数据 = data/shells.csv + data/shells_intro.csv (真实单位): 名称/参数/多语言简介
+装甲数据 = data/armors.csv: 内部键/参数/多语言显示名
 图标 = pic/ 文件夹: 炮弹图都朝上画; 选择栏图标=弹+损伤/爆炸层+装甲层三层合成
 音频 = sound/bgm-*.wav 循环播放(按字母顺序) ; sound/soundeffect/ 音效
 """
@@ -20,6 +21,10 @@ if getattr(sys, "frozen", False):
 else:
     BASE = os.path.dirname(os.path.abspath(__file__))
 PIC = os.path.join(BASE, "pic")                    # 图标资源文件夹
+DATA = os.path.join(BASE, "data")                  # 炮弹/炮弹介绍/装甲数据文件夹
+SHELLS_PATH = os.path.join(DATA, "shells.csv")
+SHELLS_INTRO_PATH = os.path.join(DATA, "shells_intro.csv")
+ARMORS_PATH = os.path.join(DATA, "armors.csv")
 
 # ================= 真实世界常数 =================
 G_REAL = 9.81              # 真实重力加速度(m/s²)
@@ -44,7 +49,15 @@ ARMOR_HP_K = 1.6           # 装甲结构强度系数: 板血量 = 厚度mm × �
 CHEM_PIERCE_SLOW = 0.8     # 化学能贯穿装甲后的速度保留比(逐层穿板每层乘一次)
 PENE_KEEP_FRAC = 0.20      # 穿透无衰减阈值: 等效厚度<穿深此比例则穿出无速度损失
 PENE_LOSS_K = 1.3          # 速度衰减斜率: 等效厚度每多穿深1%, 速度多损失1.3%
-MM2PX = 0.1                # 装甲尺寸换算系数: 1mm → 0.1px (装甲显示/碰撞厚度 = 厚度mm×此值)
+MM2PX = 0.1                # 装甲尺寸换算系数默认值: 1mm → 0.1px (装甲显示/碰撞厚度 = 厚度mm×此值)
+                           # 每关可单独调(levels.json 的 mm2px 字段), 关卡设计左侧滑条修改
+MM2PX_MIN = 0.01           # 关卡滑条下限
+MM2PX_MAX = 0.3            # 关卡滑条上限
+# 关卡设计左侧厚度换算滑条(竖直, 圆形滑块): 上端=MM2PX_MAX, 下端=MM2PX_MIN
+MM2PX_SLIDER_X = 22        # 滑条轨道x(最左边)
+MM2PX_SLIDER_TOP = 190     # 轨道上端y(最大值)
+MM2PX_SLIDER_BOT = 520     # 轨道下端y(最小值)
+MM2PX_SLIDER_R = 9         # 圆形滑块半径(px)
 FRICTION_MU = 0.17         # BVVD摩擦系数μ: 摩擦力≤μ·法向支撑力, 与切向驱动反向
                            # (库仑摩擦: tan(坡角)≤μ即静止; 0.17≈9.6°以下坡自锁)
 PIG_TISSUE_MM = 18         # BVVD软组织等效装甲(mm, 按r=18基准, 随r等比缩放)
@@ -68,6 +81,11 @@ ANCHOR = (150, GROUND - 90)  # 弹弓锚点(发射原点)
 MAX_DRAG = 80              # 最大拉弓距离(px), 满拉弓=初速v0
 POWER_BASE = 1.0           # 拉距→速度基准系数(满拉弓速度 = MAX_DRAG × 此值, px/帧)
 NUM_SHOTS = 10             # 总弹药数(关卡未指定时)
+LEVEL_NAME_MAX = 20        # 关卡名最大字符数(显示时按方框宽度自动缩字)
+SLOT_PITCH = 130           # 编辑器顶部关卡槽位步进(槽宽120 + 间隔10)
+SLOT_W = 120               # 单个关卡槽位宽
+SLOT_VISIBLE = 4           # 完整可见的关卡槽位数
+SLOT_VIEW_W = int(SLOT_PITCH * 4.2)   # 槽位窗口宽 = 4.2 个槽位(右侧/左侧露出部分下一槽)
 EDIT_SCROLL = 60           # 编辑器弹药面板滚轮步进(px/格, 行高30 → 一次滚2行)
 GUIDE_TURN = 3.5           # 导弹每帧最大转向角(度)
 GUIDE_ACC = 0.05           # 导弹每帧加速量(px/帧²)
@@ -123,19 +141,52 @@ RACK_EDGE = (52, 58, 36)       # 深橄榄描边/角件/铆钉
 RACK_AMMO = (40, 44, 28)       # 弹药条(深绿黑, 箱内弹药)
 
 
-# 弹种数据从 shells.csv 读取: SHELLS=按文件顺序的列表, SHELL_DICT=按名称的字典
-# 字段说明见 shells.csv 文件头注释; 改数据不用动代码
+# 弹种数据从 data/shells.csv 读取: SHELLS=按文件顺序的列表, SHELL_DICT=按名称的字典
+# 字段说明见 data/shells.csv 文件头注释; 炮弹简介在同目录 shells_intro.csv
+def load_shell_intros():
+    """读 data/shells_intro.csv → ({炮弹名: {语言: [简介行]}}, {炮弹名: {语言: 短特性}})。
+    intro 列 en/zh/ru 每格用 | 分行; trait_en/trait_zh/trait_ru 为单行短特性。"""
+    import csv
+    intros, traits = {}, {}
+    with open(SHELLS_INTRO_PATH, encoding="utf-8-sig", newline="") as f:
+        rows = [r for r in csv.reader(f) if r and not r[0].startswith("#")]
+    if not rows:
+        return intros, traits
+    header = [c.strip().lower() for c in rows[0]]
+    name_i = header.index("name")
+    for r in rows[1:]:
+        if len(r) <= name_i:
+            continue
+        name = r[name_i].strip()
+        if not name:
+            continue
+        langs, trs = {}, {}
+        for i, col in enumerate(header):
+            if col == "name" or i >= len(r):
+                continue
+            txt = r[i].strip()
+            if not txt:
+                continue
+            if col.startswith("trait_"):
+                trs[col[len("trait_"):]] = txt
+            else:
+                langs[col] = [line.strip() for line in txt.split("|") if line.strip()]
+        intros[name] = langs
+        traits[name] = trs
+    return intros, traits
+
+
 def load_shells():
-    """读 shells.csv(真实单位) → 游戏数据(内部 px/帧)。
+    """读 data/shells.csv + shells_intro.csv(真实单位) → 游戏数据(内部 px/帧)。
     换算: v0(m/s)→满拉弓出速px/帧; 穿深/装药保持真实单位。"""
     import csv
     out = []
-    with open(os.path.join(BASE, "shells.csv"), encoding="utf-8-sig") as f:
+    with open(SHELLS_PATH, encoding="utf-8-sig", newline="") as f:
         rows = [r for r in csv.reader(f)
                 if r and not r[0].startswith("#") and r[0] != "name"]
     for r in rows:
         (name, typ, img, v0, pen, fill, mass, jet_pen, rico, normalize,
-         fuze_mm, jet_n, boom_ang, trait, intro) = r
+         fuze_mm, jet_n, boom_ang) = r
         v0_ms = float(v0)
         d = dict(name=name, typ=typ, img=img,
                  v0=f"{v0_ms:g} m/s",                          # 参数卡显示
@@ -189,8 +240,6 @@ def load_shells():
                       "APHEBC": (255, 150, 60), "APHECBC": (230, 90, 40),
                       "APC": (200, 110, 30), "APCBC": (200, 110, 30),
                       "APDS": (170, 200, 230)}.get(typ, (200, 200, 200))
-        d["trait"] = "特性: " + trait
-        d["intro"] = intro.split("|")
         d["spd"] = v0_ms * SPEED_K / (MAX_DRAG * POWER_BASE)   # 出速→拉弓倍率
         # 重力倍率: 弹头越重弹道越沉(质量15kg→1.25, 4.5kg→0.85), 导弹恒0.25
         if d["guided"]:
@@ -200,6 +249,13 @@ def load_shells():
         else:
             d["grav"] = 1.0
         out.append(d)
+    # 简介/短特性按炮弹名映射; 每种语言存在 *_by_lang, 缺语言由显示函数回退中文。
+    intros, traits = load_shell_intros()
+    for d in out:
+        d["intro_by_lang"] = intros.get(d["name"], {})
+        d["trait_by_lang"] = traits.get(d["name"], {})
+        d["intro"] = d["intro_by_lang"].get("zh", [])
+        d["trait"] = d["trait_by_lang"].get("zh", "")
     return out
 
 
@@ -208,31 +264,42 @@ SHELL_DICT = {d["name"]: d for d in SHELLS}   # 按弹种名称随时读取/修�
 
 
 def load_armors():
-    """读 armors.csv → 装甲类型字典(名称→数据)。
-    字段: name, mul(厚度倍率, *前缀=显示厚固定该mm不参与计算),
-    color, hits(-1=无限/N=剩余受击次数), snap(1=吸附), ke_pen, he_pen。"""
+    """读 data/armors.csv → 装甲类型字典(内部名称→数据)。
+    核心字段: name, mul, color, hits, snap, ke_pen, he_pen, trait, intro;
+    语言列(zh,ru,en, 可扩展) → names[语言代码] = 显示名。"""
     import csv
+    core = {"name", "mul", "color", "hits", "snap", "ke_pen", "he_pen", "trait", "intro"}
     out = {}
-    with open(os.path.join(BASE, "armors.csv"), encoding="utf-8-sig") as f:
-        for r in csv.reader(f):
-            if not r or r[0].startswith("#") or r[0] == "name":
-                continue
-            (name, mul, color, hits, snap, ke_pen, he_pen, trait, intro) = r
-            m = mul.strip()
-            fixed = m.startswith("*")            # *前缀: 显示厚固定, 不参与计算
-            mul_v = float(m.lstrip("*"))
-            out[name] = dict(name=name, mul=mul_v, mul_fixed=mul_v if fixed else None,
-                             k=1.0,               # 旧字段兼容(不再使用)
-                             color=tuple(int(c) for c in color.split(",")),
-                             hits=int(hits),
-                             snap=bool(int(snap)),          # 吸附=不参与坠落
-                             ke_pen=None if ke_pen in ("", "NULL") else float(ke_pen),
-                             he_pen=None if he_pen in ("", "NULL") else float(he_pen),
-                             trait="特性: " + trait, intro=intro.split("|"))
+    with open(ARMORS_PATH, encoding="utf-8-sig", newline="") as f:
+        rows = [r for r in csv.reader(f) if r and not r[0].startswith("#")]
+    if not rows:
+        return out
+    header = [c.strip().lower() for c in rows[0]]
+    for r in rows[1:]:
+        if len(r) < len(header):
+            r = r + [""] * (len(header) - len(r))
+        g = {col: r[i].strip() for i, col in enumerate(header) if col and i < len(r)}
+        name = g.get("name", "")
+        if not name:
+            continue
+        m = g.get("mul", "")
+        fixed = m.startswith("*")            # *前缀: 显示厚固定, 不参与计算
+        mul_v = float(m.lstrip("*"))
+        names = {col: g[col] for col in header if col and col not in core and g.get(col)}
+        out[name] = dict(name=name, mul=mul_v, mul_fixed=mul_v if fixed else None,
+                         k=1.0,               # 旧字段兼容(不再使用)
+                         color=tuple(int(c) for c in g.get("color", "").split(",")),
+                         hits=int(g.get("hits", "-1")),
+                         snap=bool(int(g.get("snap", "0"))),   # 吸附=不参与坠落
+                         ke_pen=None if g.get("ke_pen", "") in ("", "NULL") else float(g["ke_pen"]),
+                         he_pen=None if g.get("he_pen", "") in ("", "NULL") else float(g["he_pen"]),
+                         trait="特性: " + g.get("trait", ""),
+                         intro=g.get("intro", "").split("|"),
+                         names=names)
     return out
 
 
-ARMORS = load_armors()        # 装甲类型表(armors.csv)
+ARMORS = load_armors()        # 装甲类型表(data/armors.csv)
 ARMOR_ORDER = list(ARMORS)    # 编辑器按此顺序切换类型
 
 
@@ -393,12 +460,13 @@ class Plate:
     ang=0水平, -90竖直。碰撞=长轴线段±w/2; 绘制=严格矩形四角。
     arn=装甲类型名(ARMORS键): 决定颜色/等效系数/可承受次数。"""
 
-    def __init__(self, cx, cy, ln, t, ang, arn="轧压均质", eq=None):
+    def __init__(self, cx, cy, ln, t, ang, arn="轧压均质", eq=None, mm2px=None):
         self.cx, self.cy, self.ln, self.t = float(cx), float(cy), float(ln), float(t)
         self.eq = float(eq) if eq is not None else None   # 爆反: 判定用等效厚度(≠块体t)
         self.ang = float(ang)
         self.arn = arn if arn in ARMORS else "轧压均质"
         self.ar = ARMORS[self.arn]
+        self.mm2px = MM2PX if mm2px is None else float(mm2px)   # 本关换算系数(缺省=全局默认)
         a = math.radians(self.ang)
         dx, dy = math.cos(a) * self.ln / 2, math.sin(a) * self.ln / 2
         self.p1 = (self.cx - dx, self.cy - dy)
@@ -409,7 +477,7 @@ class Plate:
             disp_mm = self.ar["mul_fixed"]
         else:
             disp_mm = self.t * self.ar["mul"]
-        self.w = max(2.0, disp_mm * MM2PX)
+        self.w = max(2.0, disp_mm * self.mm2px)
         self.hp = self.maxhp = self.t * ARMOR_HP_K
         # 剩余受击次数(用户口径): -1=无限, 0=已被炸飞(消失), N=还剩N次;
         # 表里其他装甲=-1(无限), 爆反=1(剩一次); consume_hit扣到0即炸飞
@@ -438,7 +506,7 @@ class Plate:
         return self.t
 
     def eff_he(self):
-        """爆炸穿深等效(mm): 爆炸/射流逐层判定用。armors.csv he_pen列=倍数:
+        """爆炸穿深等效(mm): 爆炸/射流逐层判定用。data/armors.csv he_pen列=倍数:
         爆炸等效 = 动能等效 × he_pen; NULL(空)=与动能等效相同(倍数1)。"""
         v = self.ar["he_pen"]
         if v is None:
@@ -668,7 +736,7 @@ class Pig:
                 if self._head_crushed(pl):
                     self.alive = False
                     self.frame_dx, self.frame_dy = 0.0, 0.0
-                    floats.append(["压死!", self.x, self.y - 30, 60, C_RED])
+                    floats.append([tr("play.float_crushed"), self.x, self.y - 30, 60, C_RED])
                     return
                 cxp, cyp = pl.closest(self.x, self.y)
                 dx, dy = self.x - cxp, self.y - cyp
@@ -684,7 +752,7 @@ class Pig:
                 if ny < -0.08 and impact > CRUSH_SPD:
                     self.alive = False
                     self.frame_dx, self.frame_dy = 0.0, 0.0
-                    floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
+                    floats.append([tr("play.float_smashed"), self.x, self.y - 30, 60, C_RED])
                     return
 
                 # 沿接触法线推出, 不再只修改y坐标。
@@ -733,7 +801,7 @@ class Pig:
             if impact > CRUSH_SPD:
                 self.alive = False
                 self.frame_dx, self.frame_dy = 0.0, 0.0
-                floats.append(["砸死!", self.x, GROUND - 30, 60, C_RED])
+                floats.append([tr("play.float_smashed"), self.x, GROUND - 30, 60, C_RED])
                 return
             self.y = GROUND - self.r
             self.vy = 0.0
@@ -757,7 +825,7 @@ class Pig:
                     self.alive = False
                     q.alive = False
                     self.frame_dx, self.frame_dy = 0.0, 0.0
-                    floats.append(["砸死!", self.x, self.y - 30, 60, C_RED])
+                    floats.append([tr("play.float_smashed"), self.x, self.y - 30, 60, C_RED])
                     break
                 nx, ny = (dx / dist, dy / dist) if dist > 1e-6 else (1.0, 0.0)
                 push = (min_dist - dist) / 2.0 + 0.001
@@ -1099,7 +1167,271 @@ class Shell:
 
 # ================= 关卡持久化(levels.json) =================
 LEVELS_PATH = os.path.join(BASE, "levels.json")
-SETTINGS_PATH = os.path.join(BASE, "settings.json")   # 主界面"设置"(成员组语音语种)
+SETTINGS_PATH = os.path.join(BASE, "settings.json")   # 主界面"设置"(界面语言/成员组语音语种)
+
+
+# ================= 界面多语言 =================
+# 每种语言一列; 列名就是"设置→界面语言"下拉里的选项(按此顺序自动生成, 不另写列表)。
+# 新增语言: 在这里加一列并补齐键名, 设置里就会出现该选项; 缺键回退到第一列中文。
+# 代码只引用键名, 显示时按当前列查表。仅界面文字入表; 弹种/装甲的名称、特性、简介仍为 CSV 数据原文。
+UI_TEXT = {
+    "zh-中文": {
+        "window.title": "angry3bm60",
+        "menu.title": "愤怒的3bm60",
+        "menu.start": "开始作战",
+        "menu.editor": "关卡设计",
+        "menu.settings": "设置",
+        "settings.title": "设置",
+        "settings.language": "界面语言",
+        "settings.crew_voice": "成员组语音",
+        "settings.back_hint": "ESC返回主菜单",
+        "select.title": "选择关卡",
+        "select.hint": "点击关卡卡牌开始作战 · 滚轮翻页 · ESC返回主菜单",
+        "play.hud": "关卡{n}   剩余弹药数：{ammo}   剩余bvvd数：{bvvd}",
+        "play.unit_destroyed": "摧毁单位",
+        "play.mission_complete": "任务完成",
+        "play.mission_failed": "任务失败",
+        "play.lose_subtitle": "胜败乃兵家常事，但是下一次我们会赢回来的",
+        "play.exit": "退出",
+        "play.retry": "重试本关",
+        "play.next": "下一关",
+        "play.float_blocked": "挡下!",
+        "play.float_ricochet": "跳弹!",
+        "play.float_no_pen": "未穿!",
+        "play.float_crushed": "压死!",
+        "play.float_smashed": "砸死!",
+        "detail.trait_label": "特性: ",
+        "detail.type_speed": "种类: {typ}    初速: {v0}",
+        "detail.kinetic_pen": "动能穿深: {pen:g} mm",
+        "detail.explosive_pen": "爆炸穿深: {jet:g} mm",
+        "detail.filler": "装药: {fill:g} kg",
+        "detail.filler_none": "装药: 无",
+        "detail.mass": "弹头质量: {mass:g} kg",
+        "detail.ricochet_angle": "强制跳弹角: {ra:g}°",
+        "detail.ricochet_none": "跳弹: 无",
+        "detail.normalization": "转正角: {norm:+g}°",
+        "detail.fuze_sensitivity": "引信灵敏度: {fm:g} mm",
+        "detail.fuze_instant": "引信: 瞬发",
+        "detail.blast_radius": "爆炸半径: {r:g} m",
+        "detail.blast_arc": " · 扇形{a:g}~{b:g}°",
+        "detail.close_hint": "(点击任意处关闭)",
+        "hover.speed": "初速: {v0}",
+        "hover.filler": " · 装药: {fill:g}kg",
+        "hover.kinetic_pen": "动能穿深: {pen:g}mm",
+        "hover.explosive_pen": "爆炸穿深: {jet:g}mm",
+        "hover.blast_radius": "爆炸半径: {r:g}m",
+        "editor.tool_armor": "1 装甲",
+        "editor.tool_bvvd": "2 BVVD",
+        "editor.tool_ammo_rack": "3 弹药架",
+        "editor.tool_nail": "4 钉子",
+        "editor.tool_delete": "5 删除",
+        "editor.drag_charge": "装药{g:g}g {w:.0f}×{h:.0f}px",
+        "editor.drag_plate": "长{ln}px 厚{t}mm 角{ang}°",
+        "editor.era_invalid": "✕ 只能贴在装甲板或BVVD上",
+        "editor.thickness_readout": "T={t}mm",
+        "editor.charge_readout": "装药量={g:g}g",
+        "editor.nail_hint": "钉子: 点击放置 · 钉住经过该点的装甲/弹药架(对BVVD无效)",
+        "editor.bvvd_radius": "BVVD半径 r={r}",
+        "editor.new": "＋新建",
+        "editor.saved": "已保存",
+        "editor.rename": "改名",
+        "editor.delete_level": "删关",
+        "editor.ammo": "弹药",
+        "editor.ammo_help": "左: 全部弹种(点击=加入右舱1发) · 右: 本关弹舱(点击=移除) · 滚轮滚动",
+        "editor.bay_header": "本关弹舱 ×{n}(点击移除)",
+        "editor.deleted_shell": "(已删除弹种)",
+        "editor.ammo_footer": "点左加弹 · 点右删弹 · 出战弹药=弹舱实载",
+        "editor.rename_hint": "输入新关卡名(最多{n}字) · 回车确认 · ESC取消",
+        "editor.help_armor": "装甲工具: 点材质条选类型 · 装甲板类拖拽画 · 爆反点击贴附(贴装甲板/BVVD表面) · 1/2/3/4/5切工具",
+        "editor.help_other": "弹药架: 拉斜对角放置 · 滚轮调装药量 · 钉子: 点击放置(钉住经过该点的装甲/弹药架, 对BVVD无效) · S 保存 · X 清空 · ESC返回",
+    },
+    "en-English": {
+        "window.title": "angry3bm60",
+        "menu.title": "Angry 3bm60",
+        "menu.start": "Start Battle",
+        "menu.editor": "Level Editor",
+        "menu.settings": "Settings",
+        "settings.title": "Settings",
+        "settings.language": "Interface Language",
+        "settings.crew_voice": "Crew Voice",
+        "settings.back_hint": "ESC: Back to main menu",
+        "select.title": "Select Level",
+        "select.hint": "Click a level card to start · Scroll wheel to turn pages · ESC: Back to main menu",
+        "play.hud": "Level {n}   Ammo left: {ammo}   BVVD left: {bvvd}",
+        "play.unit_destroyed": "Target destroyed",
+        "play.mission_complete": "Mission accomplished",
+        "play.mission_failed": "Mission failed",
+        "play.lose_subtitle": "We've lost, but next time victory will be ours.",
+        "play.exit": "Exit",
+        "play.retry": "Retry",
+        "play.next": "Next Level",
+        "play.float_blocked": "Blocked!",
+        "play.float_ricochet": "Ricochet!",
+        "play.float_no_pen": "No penetration!",
+        "play.float_crushed": "Crushed!",
+        "play.float_smashed": "Crushed!",
+        "detail.trait_label": "Trait: ",
+        "detail.type_speed": "Type: {typ}    Muzzle velocity: {v0}",
+        "detail.kinetic_pen": "Kinetic penetration: {pen:g} mm",
+        "detail.explosive_pen": "Explosive penetration: {jet:g} mm",
+        "detail.filler": "Explosive filler: {fill:g} kg",
+        "detail.filler_none": "Explosive filler: none",
+        "detail.mass": "Projectile mass: {mass:g} kg",
+        "detail.ricochet_angle": "Ricochet angle: {ra:g}°",
+        "detail.ricochet_none": "Ricochet: none",
+        "detail.normalization": "Normalization: {norm:+g}°",
+        "detail.fuze_sensitivity": "Fuze sensitivity: {fm:g} mm",
+        "detail.fuze_instant": "Fuze: instant",
+        "detail.blast_radius": "Blast radius: {r:g} m",
+        "detail.blast_arc": " · Arc {a:g}~{b:g}°",
+        "detail.close_hint": "(Click anywhere to close)",
+        "hover.speed": "Muzzle velocity: {v0}",
+        "hover.filler": " · Filler: {fill:g}kg",
+        "hover.kinetic_pen": "Kinetic pen.: {pen:g}mm",
+        "hover.explosive_pen": "Explosive pen.: {jet:g}mm",
+        "hover.blast_radius": "Blast radius: {r:g}m",
+        "editor.tool_armor": "1 Armor",
+        "editor.tool_bvvd": "2 BVVD",
+        "editor.tool_ammo_rack": "3 Ammo Rack",
+        "editor.tool_nail": "4 Nail",
+        "editor.tool_delete": "5 Delete",
+        "editor.drag_charge": "Charge {g:g}g {w:.0f}×{h:.0f}px",
+        "editor.drag_plate": "Len {ln}px  Thick {t}mm  Angle {ang}°",
+        "editor.era_invalid": "✕ Can only attach to armor plates or BVVD",
+        "editor.thickness_readout": "T={t}mm",
+        "editor.charge_readout": "Charge={g:g}g",
+        "editor.nail_hint": "Nail: click to place · pins armor plates/ammo racks at this point (not BVVD)",
+        "editor.bvvd_radius": "BVVD radius r={r}",
+        "editor.new": "+ New",
+        "editor.saved": "Saved",
+        "editor.rename": "Rename",
+        "editor.delete_level": "Delete",
+        "editor.ammo": "Ammo",
+        "editor.ammo_help": "Left: all shells (click = +1 to right bay) · Right: level bay (click = remove) · Wheel: scroll",
+        "editor.bay_header": "Level bay ×{n} (click to remove)",
+        "editor.deleted_shell": "(removed type)",
+        "editor.ammo_footer": "Click left to add · Click right to remove · Battle ammo = bay contents",
+        "editor.rename_hint": "New level name (max {n} chars) · Enter: confirm · ESC: cancel",
+        "editor.help_armor": "Armor: pick a material below · drag to draw plates · click to attach ERA (to armor/BVVD) · 1/2/3/4/5 switch tool",
+        "editor.help_other": "Ammo rack: drag diagonally · wheel: charge · Nail: click (pins plates/racks; not BVVD) · S: save · X: clear · ESC: back",
+    },
+    "ru-Русский": {
+        "window.title": "angry3bm60",
+        "menu.title": "Злой 3bm60",
+        "menu.start": "В бой",
+        "menu.editor": "Редактор уровней",
+        "menu.settings": "Настройки",
+        "settings.title": "Настройки",
+        "settings.language": "Язык интерфейса",
+        "settings.crew_voice": "Голос экипажа",
+        "settings.back_hint": "ESC — в главное меню",
+        "select.title": "Выбор уровня",
+        "select.hint": "Нажмите на карточку уровня, чтобы начать · Колесо — листать · ESC — в главное меню",
+        "play.hud": "Уровень {n}   Снарядов: {ammo}   BVVD осталось: {bvvd}",
+        "play.unit_destroyed": "Цель уничтожена",
+        "play.mission_complete": "Миссия выполнена",
+        "play.mission_failed": "Миссия провалена",
+        "play.lose_subtitle": "Победы и поражения — обычное дело на войне, но в следующий раз мы победим.",
+        "play.exit": "Выход",
+        "play.retry": "Заново",
+        "play.next": "След. уровень",
+        "play.float_blocked": "Отбито!",
+        "play.float_ricochet": "Рикошет!",
+        "play.float_no_pen": "Не пробито!",
+        "play.float_crushed": "Раздавлен!",
+        "play.float_smashed": "Раздавлен!",
+        "detail.trait_label": "Характеристика: ",
+        "detail.type_speed": "Тип: {typ}    Нач. скорость: {v0}",
+        "detail.kinetic_pen": "Кинетическое пробитие: {pen:g} мм",
+        "detail.explosive_pen": "Фугасное пробитие: {jet:g} мм",
+        "detail.filler": "Заряд ВВ: {fill:g} кг",
+        "detail.filler_none": "Заряд ВВ: нет",
+        "detail.mass": "Масса снаряда: {mass:g} кг",
+        "detail.ricochet_angle": "Угол рикошета: {ra:g}°",
+        "detail.ricochet_none": "Рикошет: нет",
+        "detail.normalization": "Нормализация: {norm:+g}°",
+        "detail.fuze_sensitivity": "Чувствительность взрывателя: {fm:g} мм",
+        "detail.fuze_instant": "Взрыватель: мгновенный",
+        "detail.blast_radius": "Радиус взрыва: {r:g} м",
+        "detail.blast_arc": " · Сектор {a:g}~{b:g}°",
+        "detail.close_hint": "(Нажмите в любом месте, чтобы закрыть)",
+        "hover.speed": "Нач. скорость: {v0}",
+        "hover.filler": " · Заряд: {fill:g}кг",
+        "hover.kinetic_pen": "Кин. пробитие: {pen:g}мм",
+        "hover.explosive_pen": "Фуг. пробитие: {jet:g}мм",
+        "hover.blast_radius": "Радиус взрыва: {r:g}м",
+        "editor.tool_armor": "1 Броня",
+        "editor.tool_bvvd": "2 BVVD",
+        "editor.tool_ammo_rack": "3 Боеукладка",
+        "editor.tool_nail": "4 Гвоздь",
+        "editor.tool_delete": "5 Удалить",
+        "editor.drag_charge": "Заряд {g:g}г {w:.0f}×{h:.0f}px",
+        "editor.drag_plate": "Длина {ln}px  Толщ. {t}мм  Угол {ang}°",
+        "editor.era_invalid": "✕ Только к бронеплитам или BVVD",
+        "editor.thickness_readout": "T={t}мм",
+        "editor.charge_readout": "Заряд={g:g}г",
+        "editor.nail_hint": "Гвоздь: клик — поставить · крепит бронеплиты/боеукладку в этой точке (на BVVD не действует)",
+        "editor.bvvd_radius": "Радиус BVVD r={r}",
+        "editor.new": "+ Новый",
+        "editor.saved": "Сохранено",
+        "editor.rename": "Переим.",
+        "editor.delete_level": "Удалить",
+        "editor.ammo": "Боепр.",
+        "editor.ammo_help": "Слева: все снаряды (клик — +1) · Справа: отсек (клик — убрать) · Колесо — прокрутка",
+        "editor.bay_header": "Отсек ×{n} (клик — убрать)",
+        "editor.deleted_shell": "(тип удалён)",
+        "editor.ammo_footer": "Слева — добавить · Справа — убрать · В бой идёт содержимое отсека",
+        "editor.rename_hint": "Новое имя уровня (до {n} симв.) · Enter — подтвердить · ESC — отмена",
+        "editor.help_armor": "Броня: выберите материал ниже · плиту — протяжкой · ДЗ — кликом на броню/BVVD · 1/2/3/4/5 — инструмент",
+        "editor.help_other": "Боеукладка: диагональ · колесо: заряд · Гвоздь: клик (плиты/ящик; не BVVD) · S: сохранить · X: очистить · ESC: назад",
+    },
+}
+UI_LANG = next(iter(UI_TEXT))      # 当前界面语言 = 表里的列名(存 settings.json)
+
+
+def default_ui_lang():
+    """默认界面语言 = 表的第一列(中文)。"""
+    return next(iter(UI_TEXT))
+
+
+def set_ui_lang(code):
+    """切换当前界面语言; 不在表里的列名回退第一列。"""
+    global UI_LANG
+    UI_LANG = code if code in UI_TEXT else default_ui_lang()
+
+
+def tr(key):
+    """按当前界面语言取表里的文字; 当前列缺键回退第一列, 都没有则原样返回键名。"""
+    col = UI_TEXT.get(UI_LANG) or {}
+    if key in col:
+        return col[key]
+    return next(iter(UI_TEXT.values()), {}).get(key, key)
+
+
+def ui_lang_code():
+    """当前界面语言列名的语言代码: 'zh-中文' → 'zh'。"""
+    return str(UI_LANG).split("-", 1)[0].strip().lower()
+
+
+def shell_intro(d):
+    """取当前界面语言的炮弹简介行; 该语言缺内容时回退中文。"""
+    by = d.get("intro_by_lang") or {}
+    return by.get(ui_lang_code()) or by.get("zh") or []
+
+
+def shell_trait(d):
+    """取当前界面语言的炮弹短特性; 该语言缺内容时回退中文。"""
+    by = d.get("trait_by_lang") or {}
+    return by.get(ui_lang_code()) or by.get("zh") or ""
+
+
+def armor_name(arn):
+    """装甲显示名: 按当前界面语言取 armors.csv 的 zh/ru/en 列; 缺列回退中文/内部键。"""
+    ar = ARMORS.get(arn)
+    if not ar:
+        return arn
+    names = ar.get("names") or {}
+    return names.get(ui_lang_code()) or names.get("zh") or arn
 
 
 def crew_langs():
@@ -1113,15 +1445,17 @@ def crew_langs():
 
 
 def load_settings():
-    """读 settings.json(不存在/损坏=默认值); 语种不在 crew_langs() 里回退第一个。"""
+    """读 settings.json(不存在/损坏=默认值); 语音语种回退第一个, 界面语言回退表的第一列。"""
     langs = crew_langs()
-    out = {"crew_lang": langs[0] if langs else ""}
+    out = {"crew_lang": langs[0] if langs else "", "lang": default_ui_lang()}
     if os.path.exists(SETTINGS_PATH):
         try:
             with open(SETTINGS_PATH, encoding="utf-8") as f:
                 data = json.load(f)
             if data.get("crew_lang") in langs:
                 out["crew_lang"] = data["crew_lang"]
+            if data.get("lang") in UI_TEXT:
+                out["lang"] = data["lang"]
         except Exception:
             pass
     return out
@@ -1141,6 +1475,7 @@ def default_level():
         name="钢铁防线",
         shots=10,
         shells=None, ammo=None,
+        mm2px=MM2PX,
         plates=[dict(cx=473, cy=(GROUND + 350) / 2, ln=330, t=40, ang=-84),   # 薄板
                 dict(cx=660, cy=(GROUND + 385) / 2, ln=340, t=300, ang=-33),  # 45°斜重甲
                 dict(cx=840, cy=(GROUND + 330) / 2, ln=310, t=500, ang=-88)], # 巨甲
@@ -1154,12 +1489,14 @@ def default_level():
 
 def empty_level():
     return dict(name="新关卡", shots=NUM_SHOTS, shells=None, ammo=None,
+                mm2px=MM2PX,
                 magazine=[], bay=[], plates=[], pigs=[], racks=[], nails=[])
 
 
 def load_levels():
     """读 levels.json; 不存在则内置默认关卡。
-    旧存档兼容: 关卡缺 racks/nails 键时补空列表(弹药架/钉子功能上线前的存档)。"""
+    旧存档兼容: 关卡缺 racks/nails 键时补空列表(弹药架/钉子功能上线前的存档);
+    缺 mm2px 键时补默认系数(每关装甲厚度换算滑条上线前的存档)。"""
     if os.path.exists(LEVELS_PATH):
         try:
             with open(LEVELS_PATH, encoding="utf-8") as f:
@@ -1168,6 +1505,7 @@ def load_levels():
                 for lv in data["levels"]:
                     lv.setdefault("racks", [])
                     lv.setdefault("nails", [])
+                    lv.setdefault("mm2px", MM2PX)
                 return data["levels"]
         except Exception:
             pass
@@ -1187,8 +1525,9 @@ def spawn_level(level, sprites):
     宿主消失时爆反一起消失(era_follow)。
     弹药(用户口径): level["shells"]=本关可用弹种名列表(缺省=全部);
     level["ammo"]={弹名:数量}(缺省=每弹shots发; "shots"=总弹药数仍有效)。"""
+    k_mm = level_mm2px(level)
     plates = [Plate(p["cx"] + RES_X, p["cy"] + RES_Y, p["ln"], p["t"],
-                    p.get("ang", 0), p.get("arn", "轧压均质"), p.get("eq"))
+                    p.get("ang", 0), p.get("arn", "轧压均质"), p.get("eq"), k_mm)
               for p in level["plates"]]
     # 关卡设计时已经相互重叠的普通装甲视为固定连接(焊接/叠合结构)。
     # 这些关系在运行期间保持, 由 plates_fall 作为整体坠落, 不互相挤开。
@@ -1223,7 +1562,7 @@ def spawn_level(level, sprites):
                     pl.hoff = (pl.cx - q.x, pl.cy - q.y)
                     break
     # ---- 携带量(新口径: bay=关卡弹舱, 出战弹药=舱内实载; 旧字段shells/ammo不再用) ----
-    # 弹舱里已从shells.csv删除的弹种: 数据保留(不丢失/保存时不被清掉)但隐藏
+    # 弹舱里已从data/shells.csv删除的弹种: 数据保留(不丢失/保存时不被清掉)但隐藏
     # 不可用 — ammo里记为-1占位, 选弹栏/图标/数字键名单都按"在SHELL_DICT里"过滤。
     ammo = {}
     for n in (level.get("bay") or []):
@@ -1379,7 +1718,7 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
                 else:                          # blocked: 弹体被挡下消耗
                     sh.state = "done"
                     sparks_local(g, sh.x, sh.y, 6, (255, 170, 60))
-                    add_float("挡下!", sh.x, sh.y - 24, C_ORANGE)
+                    add_float(tr("play.float_blocked"), sh.x, sh.y - 24, C_ORANGE)
                 break
         if sh.state == "fly":
             for p in g["pigs"]:
@@ -1409,7 +1748,7 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
                         ricochet(sh, nx, ny)      # 贴着表面弹飞, 继续飞行
                         sh.x = p.x + nx * (p.r + 12)
                         sh.y = p.y + ny * (p.r + 12)
-                        add_float("跳弹!", p.x, p.y - 30, C_BLUE)
+                        add_float(tr("play.float_ricochet"), p.x, p.y - 30, C_BLUE)
                         sparks_local(g, p.x, p.y, 5, (210, 225, 255))
                     else:
                         p.alive = False           # BVVD死, 不吞弹借过继续
@@ -1479,7 +1818,7 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
     # 屏幕中央往上1/5处突然出现"摧毁单位"(白字红描边), 1.5秒后0.5秒渐隐
     _dead_now = sum(1 for p in g["pigs"] if id(p) in _alive0 and not p.alive)
     if _dead_now:
-        add_banner(g, "摧毁单位", KILL_BANNER_HOLD, KILL_BANNER_FADE, red_outline=True)
+        add_banner(g, tr("play.unit_destroyed"), KILL_BANNER_HOLD, KILL_BANNER_FADE, red_outline=True)
 
     # 成员组语音(用户口径): 只要有BVVD阵亡, 过1秒后播放; 播放过程中再有阵亡
     # 不叠加新一轮; 播放完之后又有阵亡才再播(阵亡发生在1秒等待期内不重置计时)
@@ -1556,11 +1895,12 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
     # 厚度标注(最上层, 鼠标右侧): 材质名+最终等效穿深(只显计算结果, 无过程)
     if _hov_pl is not None:
         _hp = _hov_pl
-        _lbl = f"{_hp.arn} {_hp.eff_ke():g}mm"
-        _lv = font.render(_lbl, True, C_HOVER)
+        _lbl = f"{armor_name(_hp.arn)} {_hp.eff_ke():g}mm"
+        _fitw = max(100, W - mx_ - 30)
+        _lv = fit_surf(_lbl, font, 18, _fitw, C_HOVER)
         # 橙字白描边(描边层四周偏移1px, 不然看不清)
         for _dx, _dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            screen.blit(font.render(_lbl, True, (255, 255, 255)),
+            screen.blit(fit_surf(_lbl, font, 18, _fitw, (255, 255, 255)),
                         (mx_ + 16 + _dx, my_ - 10 + _dy))
         screen.blit(_lv, (mx_ + 16, my_ - 10))
 
@@ -1631,15 +1971,16 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
         if f[3] <= 0:
             g["floats"].remove(f)
             continue
-        t2 = mid.render(f[0], True, f[4])
+        t2 = fit_surf(f[0], mid, 22, 320, f[4], True)
         screen.blit(t2, (f[1] - t2.get_width() // 2, f[2] - (60 - f[3])))
 
     # ---- HUD: 左上一行(用户口径: 关卡x · 剩余弹药 · 剩余BVVD, 不再写操作提示行) ----
     d = SHELLS and g["shell"].d
     _tot = sum(max(0, v) for v in g["ammo"].values())   # 已删除弹种(-1)不计入总数
-    t1 = (f"关卡{get_cur_level() + 1}   剩余弹药数：{_tot}   "
-          f"剩余bvvd数：{sum(p.alive for p in g['pigs'])}")
-    screen.blit(mid.render(t1, True, BLACK), (10, 8))
+    t1 = tr("play.hud").format(
+        n=get_cur_level() + 1, ammo=_tot,
+        bvvd=sum(p.alive for p in g["pigs"]))
+    screen.blit(fit_surf(t1, mid, 22, W - 20, BLACK, True), (10, 8))
 
     # ---- 底部中央: 弹种选择栏(只列本关弹舱有的弹, 可视窗口滚动) ----
     # 名单=本关ammo里还有数据且>0发的弹(按SHELLS表序); 已删除弹种(-1占位)不显示
@@ -1677,49 +2018,62 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
         yy = panel.y + 14
         # 顶层: 说明叠加图(heat类=Heat=Heat tank, 其他带=图; 普通弹=本体)
         top_img = DETAIL_TOP[d["name"]]
-        screen.blit(top_img, top_img.get_rect(midright=(panel.right - 30, panel.y + 70)))
-        screen.blit(mid.render(d["name"], True, BLACK), (px, yy))
+        _img_rect = top_img.get_rect(midright=(panel.right - 30, panel.y + 70))
+        screen.blit(top_img, _img_rect)
+        # 与右侧说明图同高的行, 右边界让到图左侧; 其余行可用满面板宽度。
+        _hdr_w = max(80, _img_rect.left - px - 8)
+        _dw = lambda y: _hdr_w if y < _img_rect.bottom else 426
+        screen.blit(fit_surf(d["name"], mid, 22, _dw(yy), BLACK, True), (px, yy))
         yy += 30
-        screen.blit(font.render(f"种类: {d['typ']}    初速: {d['v0']}", True, BLACK), (px, yy))
+        screen.blit(fit_surf(tr("detail.type_speed").format(
+            typ=d["typ"], v0=d["v0"]), font, 18, _dw(yy), BLACK), (px, yy))
         yy += 24
         if d["pen"] is not None:
-            screen.blit(font.render(f"动能穿深: {d['pen']:g} mm", True, C_RED), (px, yy))
+            screen.blit(fit_surf(tr("detail.kinetic_pen").format(
+                pen=d["pen"]), font, 18, _dw(yy), C_RED), (px, yy))
             yy += 24
         if d["jet_pen"] is not None:
-            screen.blit(font.render(f"爆炸穿深: {d['jet_pen']:g} mm", True, C_RED), (px, yy))
+            screen.blit(fit_surf(tr("detail.explosive_pen").format(
+                jet=d["jet_pen"]), font, 18, _dw(yy), C_RED), (px, yy))
             yy += 24
-        screen.blit(font.render(f"装药: {d['fill']:g} kg" if d["fill"] else "装药: 无",
-                                True, BLACK), (px, yy))
+        _fill_txt = (tr("detail.filler").format(fill=d["fill"]) if d["fill"]
+                     else tr("detail.filler_none"))
+        screen.blit(fit_surf(_fill_txt, font, 18, _dw(yy), BLACK), (px, yy))
         yy += 24
         if d["mass"]:
-            screen.blit(font.render(f"弹头质量: {d['mass']:g} kg", True, BLACK), (px, yy))
+            screen.blit(fit_surf(tr("detail.mass").format(
+                mass=d["mass"]), font, 18, _dw(yy), BLACK), (px, yy))
             yy += 24
         ra = d.get("rico")
-        screen.blit(font.render(f"强制跳弹角: {ra:g}°" if ra is not None else "跳弹: 无",
-                                True, C_BLUE), (px, yy))
+        _rico_txt = (tr("detail.ricochet_angle").format(ra=ra) if ra is not None
+                     else tr("detail.ricochet_none"))
+        screen.blit(fit_surf(_rico_txt, font, 18, _dw(yy), C_BLUE), (px, yy))
         yy += 24
-        screen.blit(font.render(f"转正角: {d['normalize']:+g}°",
-                                True, (150, 60, 180)), (px, yy))
+        screen.blit(fit_surf(tr("detail.normalization").format(
+            norm=d["normalize"]), font, 18, _dw(yy), (150, 60, 180)), (px, yy))
         yy += 24
         fm = d.get("fuze_mm")
         if fm is not None:
-            txt = f"引信灵敏度: {fm:g} mm" if fm > 0 else "引信: 瞬发"
-            screen.blit(font.render(txt, True, (150, 60, 180)), (px, yy))
+            txt = (tr("detail.fuze_sensitivity").format(fm=fm) if fm > 0
+                   else tr("detail.fuze_instant"))
+            screen.blit(fit_surf(txt, font, 18, _dw(yy), (150, 60, 180)), (px, yy))
             yy += 24
         if d["blast"]:
             ba = d.get("boom_ang")
-            bt = f"爆炸半径: {d['blast'] / PX_PER_M:g} m"
+            bt = tr("detail.blast_radius").format(r=d["blast"] / PX_PER_M)
             if ba is not None:
-                bt += f" · 扇形{ba[0]:g}~{ba[1]:g}°" + ("*" if d.get("boom_world") else "")
-            screen.blit(font.render(bt, True, (200, 120, 20)), (px, yy))
+                bt += tr("detail.blast_arc").format(a=ba[0], b=ba[1]) \
+                    + ("*" if d.get("boom_world") else "")
+            screen.blit(fit_surf(bt, font, 18, _dw(yy), (200, 120, 20)), (px, yy))
             yy += 24
         yy += 4
-        screen.blit(mid.render(d["trait"], True, (0, 110, 60)), (px, yy))
+        _trait_txt = tr("detail.trait_label") + shell_trait(d)
+        screen.blit(fit_surf(_trait_txt, mid, 22, _dw(yy), (0, 110, 60), True), (px, yy))
         yy += 30
-        for ln in d["intro"]:
-            screen.blit(font.render(ln, True, BLACK), (px, yy))
+        for ln in shell_intro(d):
+            screen.blit(fit_surf(ln, font, 18, _dw(yy), BLACK), (px, yy))
             yy += 22
-        screen.blit(small.render("(点击任意处关闭)", True, (150, 150, 150)),
+        screen.blit(fit_surf(tr("detail.close_hint"), small, 14, 426, (150, 150, 150)),
                     (px, panel.bottom - 26))
 
     # 屏幕中央提示("摧毁单位"等): 突然出现→停留→渐隐
@@ -1728,13 +2082,14 @@ def handle_play(screen, g, font, small, mid, big, SPRITES, MINI, BIG_ICON,
     # 胜负: 屏幕中心往上1/3处(上下三分, 距顶1分), 白字不加粗无描边;
     # 失败时换行用约1/2字号再写一行; 下部三个按钮(退出/重试本关/下一关)
     if g["over"]:
-        msg = "任务完成" if g["over"] == "win" else "任务失败"
-        t3 = banner_font().render(msg, True, WHITE)
+        msg = tr("play.mission_complete") if g["over"] == "win" else tr("play.mission_failed")
+        t3 = fit_surf(msg, banner_font(), BANNER_FONT_SIZE, 860, WHITE)
         _tb = t3.get_rect(center=(W // 2, H // 3))
         screen.blit(t3, _tb)
         if g["over"] == "lose":
-            t3b = banner_font(BANNER_FONT_SIZE // 2).render(
-                "胜败乃兵家常事，但是下一次我们会赢回来的", True, WHITE)
+            _sub_size = BANNER_FONT_SIZE // 2
+            t3b = fit_surf(tr("play.lose_subtitle"),
+                           banner_font(_sub_size), _sub_size, 860, WHITE)
             screen.blit(t3b, t3b.get_rect(midtop=(W // 2, _tb.bottom + 8)))
         draw_end_btns(screen, g["over"], mid)
 
@@ -1938,7 +2293,7 @@ def fan_damage_g(g, add_float, x, y, d, base_dir, jet_n=1):
                     dead_pigs.append(p)
         # 本股未穿提示: 全部射线被截断且一块板都没炸掉 → 扇形整体未穿
         if pen0 > 0 and not round_plates and min(reaches) < r - 1.0:
-            add_float("未穿!", x, y - 24, C_RED)
+            add_float(tr("play.float_no_pen"), x, y - 24, C_RED)
         # 扇形可视化(每股一张): 第n股起始帧=-JET_SEQ_GAP×n, 帧差单独可调 —
         # 调小=两股重叠更连贯, ≥JET_T=前股画完后股才出现: 统一黄橙填充
         # 扇(全圆=36小扇拼满的整圆), 逐射线画到截断处; 不再另画圆形爆炸动画 —
@@ -2742,7 +3097,7 @@ def _rack_fall(racks, g=None, add_float=None, nails=None):
                 continue
             if dist <= 1e-7 or dy / dist <= -0.5:
                 p.alive = False
-                add_float("压死!", p.x, p.y - 30, C_RED)
+                add_float(tr("play.float_crushed"), p.x, p.y - 30, C_RED)
 
 
 def _member_vertical_contact(a, b):
@@ -2944,7 +3299,7 @@ def hit_plate_g(g, sh, pl, seg_p0, seg_p1, explode, _sj=None, add_float=None):
             sh.cooldown, sh.cd_plate = 1, pl
             return False               # 穿透爆反后继续飞
 
-        add_float("未穿!", cx, cy - 24, C_RED)
+        add_float(tr("play.float_no_pen"), cx, cy - 24, C_RED)
         sparks_local(g, cx, cy, 5, (200, 205, 215))
         sh.state = "done"              # 未穿透爆反: 弹体终止, 不再命中后方BVVD
         return True
@@ -2978,7 +3333,7 @@ def hit_plate_g(g, sh, pl, seg_p0, seg_p1, explode, _sj=None, add_float=None):
         ricochet(sh, nx, ny)
         sh.x = cx + sh.vx / (math.hypot(sh.vx, sh.vy) or 1) * (pl.w / 2 + 12)
         sh.y = cy + sh.vy / (math.hypot(sh.vx, sh.vy) or 1) * (pl.w / 2 + 12)
-        add_float("跳弹!", cx, cy - 24, C_BLUE)
+        add_float(tr("play.float_ricochet"), cx, cy - 24, C_BLUE)
         sparks_local(g, cx, cy, 6, (210, 225, 255))
         return False
     # ================ 4) 击穿判定(动能穿深 vs 等效厚度) ================
@@ -2997,7 +3352,7 @@ def hit_plate_g(g, sh, pl, seg_p0, seg_p1, explode, _sj=None, add_float=None):
         sh.cooldown, sh.cd_plate = 1, pl  # 穿板冷却: 板体内持续, 穿出解除(handle_play)
         return False
     # ---- 未击穿: 弹体消失 ----
-    add_float("未穿!", cx, cy - 24, C_RED)
+    add_float(tr("play.float_no_pen"), cx, cy - 24, C_RED)
     sparks_local(g, cx, cy, 5, (200, 205, 215))
     if chem and sh.fuz is not None and (sh.fuz <= 0 or eff >= sh.fuz):
         # 引信打火(余量耗尽/撞击够狠): 受击侧起爆伤害判定
@@ -3089,28 +3444,65 @@ def play_crew_voice(aud, lang):
     return 0
 
 
-_BANNER_FONTS = {}
+_UI_FONTS = {}
 
 
-def banner_font(size=None):
-    """屏幕中央提示用字体(常规体不加粗; 按字号懒加载缓存)。"""
-    if size is None:
-        size = BANNER_FONT_SIZE
-    if size not in _BANNER_FONTS:
-        f = None
-        for path in [os.path.join(BASE, "font", "msyh.ttc")] + [
-                os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", n)
-                for n in ("msyh.ttc", "simhei.ttf", "simsun.ttc")]:
+def ui_font(size, bold=False):
+    """界面字体(按字号/粗细缓存): 直接加载随包 font/ 字体文件, 不走 SysFont。
+    SysFont 首次调用会扫注册表, 个别机器注册表里某条字体值是整数(REG_DWORD),
+    pygame 拿它当路径 splitext 就崩; 字体文件放包里也彻底不碰注册表。"""
+    size = max(1, int(size))
+    key = (size, bool(bold))
+    f = _UI_FONTS.get(key)
+    if f is not None:
+        return f
+    f = None
+    for name in (("msyhbd.ttc",) if bold else ("msyh.ttc",)):
+        path = os.path.join(BASE, "font", name)
+        if os.path.isfile(path):
+            try:
+                f = pygame.font.Font(path, size)
+                break
+            except pygame.error:
+                f = None
+    if f is None:
+        for name in ("msyh.ttc", "msyhbd.ttc" if bold else "msyh.ttf",
+                     "simhei.ttf", "simsun.ttc", "arial.ttf"):   # 兜底: 系统字体
+            path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
             if os.path.isfile(path):
                 try:
                     f = pygame.font.Font(path, size)
                     break
                 except pygame.error:
-                    continue
-        if f is None:
-            f = pygame.font.Font(None, size)
-        _BANNER_FONTS[size] = f
-    return _BANNER_FONTS[size]
+                    f = None
+    if f is None:
+        f = pygame.font.Font(None, size)   # 最后兜底: pygame 内置字体
+    _UI_FONTS[key] = f
+    return f
+
+
+def fit_font(text, size, max_width, bold=False, min_size=1):
+    """给 text 选能放进 max_width 的最大字号: 原字号放得下就原样, 放不下逐级缩小到放得下。"""
+    f = ui_font(size, bold)
+    if f.size(text)[0] <= max_width:
+        return f
+    for s in range(int(size) - 1, int(min_size) - 1, -1):
+        f = ui_font(s, bold)
+        if f.size(text)[0] <= max_width:
+            return f
+    return ui_font(min_size, bold)
+
+
+def fit_surf(text, font, size, max_width, color=BLACK, bold=False):
+    """渲染文字并限制最大宽度: 原字号放得下就用传入字体, 超出则自动缩小字号。"""
+    if font is not None and font.size(text)[0] <= max_width:
+        return font.render(text, True, color)
+    return fit_font(text, size, max_width, bold).render(text, True, color)
+
+
+def banner_font(size=None):
+    """屏幕中央提示用字体(常规体不加粗; 按字号懒加载缓存)。"""
+    return ui_font(BANNER_FONT_SIZE if size is None else size, False)
 
 
 def add_banner(g, txt, hold, fade, red_outline=False):
@@ -3121,7 +3513,6 @@ def add_banner(g, txt, hold, fade, red_outline=False):
 def _draw_banners(screen, g):
     """画屏幕中央提示并推进计时: 突然出现(全不透明), 停留hold帧后fade帧渐隐。
     白字不加粗; red_outline=True=四周红色描边, 否则无描边。"""
-    bf = banner_font()
     for bn in g.get("banners", [])[:]:
         txt, age, hold, fade, red_outline = bn
         bn[1] = age + 1
@@ -3131,6 +3522,7 @@ def _draw_banners(screen, g):
         alpha = 255 if age < hold else int(255 * (1.0 - (age - hold) / max(1, fade)))
         alpha = max(0, min(255, alpha))
         cy = H // 5 if red_outline else H // 6
+        bf = fit_font(txt, BANNER_FONT_SIZE, 860, False)
         if red_outline:
             out = bf.render(txt, True, C_RED)
             out.set_alpha(alpha)
@@ -3174,6 +3566,22 @@ def back_btn():
     return pygame.Rect(10, H - 44, 76, 36)
 
 
+def _draw_gear_icon(screen, cx, cy, r, col=BLACK, hole=None):
+    """设置按钮的小齿轮(矢量绘制, 不依赖字体里是否有齿轮字形)。"""
+    pts = []
+    step = 2 * math.pi / 8
+    for k in range(8):
+        a = k * step
+        for da, rad in ((-0.32, 0.76), (-0.22, 1.0), (0.22, 1.0), (0.32, 0.76)):
+            ang = a + da * step
+            pts.append((cx + math.cos(ang) * r * rad,
+                        cy + math.sin(ang) * r * rad))
+    pygame.draw.polygon(screen, col, pts)
+    if hole is not None:
+        pygame.draw.circle(screen, hole, (round(cx), round(cy)),
+                           max(2, int(round(r * 0.30))))
+
+
 def _draw_exit_icon(screen, cx, cy, col=BLACK, k=1.0):
     """退出箭头图标: 右侧门框(开口朝左) + 向左穿出的箭头。
     返回按钮与结算"退出"按钮共用(不用文字: 默认字体没有中文字形会画成方框)。"""
@@ -3198,24 +3606,25 @@ def draw_back_btn(screen):
 def end_btn_rects(over):
     """结算画面下部三个按钮: 退出 / 重试本关 / 下一关(下一关仅胜利时显示)。"""
     if over == "win":
-        return [("退出", pygame.Rect(W // 2 - 250, H - 110, 150, 44)),
-                ("重试本关", pygame.Rect(W // 2 - 75, H - 110, 150, 44)),
-                ("下一关", pygame.Rect(W // 2 + 100, H - 110, 150, 44))]
-    return [("退出", pygame.Rect(W // 2 - 160, H - 110, 150, 44)),
-            ("重试本关", pygame.Rect(W // 2 + 10, H - 110, 150, 44))]
+        return [("退出", pygame.Rect(W // 2 - 280, H - 110, 180, 44)),
+                ("重试本关", pygame.Rect(W // 2 - 90, H - 110, 180, 44)),
+                ("下一关", pygame.Rect(W // 2 + 100, H - 110, 180, 44))]
+    return [("退出", pygame.Rect(W // 2 - 185, H - 110, 180, 44)),
+            ("重试本关", pygame.Rect(W // 2 + 5, H - 110, 180, 44))]
 
 
 def draw_end_btns(screen, over, mid):
     """画结算画面下部按钮(退出=退出箭头图标 / 重试本关 / 下一关)。"""
     cols = {"退出": (220, 220, 220), "重试本关": (250, 230, 120),
             "下一关": (170, 230, 170)}
+    _keys = {"退出": "play.exit", "重试本关": "play.retry", "下一关": "play.next"}
     for txt, r in end_btn_rects(over):
         pygame.draw.rect(screen, cols[txt], r, border_radius=10)
         pygame.draw.rect(screen, BLACK, r, 3, border_radius=10)
         if txt == "退出":
             _draw_exit_icon(screen, r.centerx, r.centery, k=1.25)
         else:
-            t = mid.render(txt, True, BLACK)
+            t = fit_surf(tr(_keys[txt]), mid, 22, r.w - 20, BLACK, True)
             screen.blit(t, t.get_rect(center=r.center))
 
 
@@ -3272,7 +3681,7 @@ def main():
     pygame.init()
     # 固定1920x1080窗口; 真1:1像素, 世界坐标随分辨率扩展
     window = apply_disp()
-    pygame.display.set_caption("angry3bm60")
+    pygame.display.set_caption(tr("window.title"))
     pygame.key.stop_text_input()  # 屏蔽输入法，防止中文输入法吞掉按键
     # 逻辑画布=窗口同尺寸Surface: 所有绘制/事件坐标都是原生像素, 无任何缩放
     screen = pygame.Surface((W, H))
@@ -3284,31 +3693,11 @@ def main():
         k, ox, oy = view_rect()
         return (mx - ox) / k, (my - oy) / k
     clock = pygame.time.Clock()
-    # 字体: 直接加载随包分发的 font/ 字体文件, 不走 SysFont —— SysFont 首次调用会扫注册表
-    # 全部字体, 个别机器注册表里某条字体值是整数(REG_DWORD), pygame 拿它当路径
-    # splitext 就崩(打包 exe 后尤其常见); 字体文件放包里则彻底不碰注册表, 换机器也不缺字体
-    def load_font(size, bold=False):
-        names = ("msyhbd.ttc",) if bold else ("msyh.ttc",)
-        for name in names:
-            path = os.path.join(BASE, "font", name)
-            if os.path.isfile(path):
-                try:
-                    return pygame.font.Font(path, size)
-                except pygame.error:
-                    continue
-        for name in ("msyh.ttc", "msyhbd.ttc" if bold else "msyh.ttf",
-                     "simhei.ttf", "simsun.ttc", "arial.ttf"):   # 兜底: 系统字体
-            path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
-            if os.path.isfile(path):
-                try:
-                    return pygame.font.Font(path, size)
-                except pygame.error:
-                    continue
-        return pygame.font.Font(None, size)   # 最后兜底: pygame 内置字体
-    font = load_font(18)
-    small = load_font(14)
-    mid = load_font(22, bold=True)
-    big = load_font(50, bold=True)
+    # 字体: 随包 font/ 字体文件(ui_font 按字号/粗细缓存), 不走 SysFont。
+    font = ui_font(18)
+    small = ui_font(14)
+    mid = ui_font(22, bold=True)
+    big = ui_font(50, bold=True)
 
     BVVD_IMG = pygame.image.load(os.path.join(PIC, "bvvd.png")).convert_alpha()
 
@@ -3325,7 +3714,9 @@ def main():
         DETAIL_TOP[d["name"]] = load_pic(ov, 120) if ov else load_pic(d["img"], 120)
 
     levels = load_levels()
-    settings = load_settings()     # 主界面"设置": 成员组语音语种(settings.json)
+    settings = load_settings()     # 主界面"设置": 界面语言/成员组语音语种(settings.json)
+    set_ui_lang(settings["lang"])  # 界面文字按 UI_TEXT 的当前语言列显示
+    pygame.display.set_caption(tr("window.title"))
     cur_level = 0
     mode = "menu"            # menu | select | play | edit | settings
     sel = 0
@@ -3413,8 +3804,10 @@ def main():
     def add_float(txt, x, y, color=C_RED):
         g["floats"].append([txt, x, y, 60, color])
         # 飘字挂钩音效(用户口径: 击穿/未穿/跳弹/砸死等关键事件都有声)
-        _fx = {"击穿": "penetrate", "未穿": "nonpen", "跳弹": "nonpen",
-               "砸死": "bvvdboom"}
+        _fx = {"击穿": "penetrate",
+               tr("play.float_no_pen"): "nonpen",
+               tr("play.float_ricochet"): "nonpen",
+               tr("play.float_smashed"): "bvvdboom"}
         for _k, _n in _fx.items():
             if txt.startswith(_k):
                 play_fx(AUD, _n)
@@ -3442,8 +3835,8 @@ def main():
             elif e.type == pygame.TEXTINPUT and mode == "edit" \
                     and ed.get("rename") is not None:
                 # 改名输入态: 接收系统输入法上屏文字(中文/英文/数字都行)
-                # 限6字符(汉字/字母都按1个算)
-                if len(ed["rename"]) + len(e.text) <= 6:
+                # 限 LEVEL_NAME_MAX 字符(汉字/字母都按1个算)
+                if len(ed["rename"]) + len(e.text) <= LEVEL_NAME_MAX:
                     ed["rename"] += e.text
                 ed["ime"] = ""                 # 上屏后清组词缓冲
             elif e.type == pygame.KEYDOWN:
@@ -3482,7 +3875,7 @@ def main():
                         if sc == pygame.KSCAN_RETURN or sc == pygame.KSCAN_KP_ENTER:
                             lv = levels[ed.get("cur", 0)]
                             if ed["rename"].strip():
-                                lv["name"] = ed["rename"].strip()[:6]
+                                lv["name"] = ed["rename"].strip()[:LEVEL_NAME_MAX]
                             ed["rename"] = None
                             ed["ime"] = ""
                             save_levels(levels)
@@ -3553,7 +3946,7 @@ def main():
                     if 10 <= _pos[1] <= 44:
                         ed["slot_scroll"] = max(0, min(
                             ed.get("slot_scroll", 0) - e.y,
-                            max(0, len(levels) - (W // 130 - 2))))
+                            max(0, len(levels) - SLOT_VISIBLE)))
                         continue
                     # 材质条横滚
                     if ed["tool"] == "plate" and 130 <= _pos[1] <= 158:
@@ -3578,7 +3971,7 @@ def main():
                         save_levels(levels)
                         ed["cur"] = len(levels) - 1
                         set_cur_level(len(levels) - 1)
-                        ed["slot_scroll"] = max(0, len(levels) - (W // 130 - 2))
+                        ed["slot_scroll"] = max(0, len(levels) - SLOT_VISIBLE)
                     elif pos[1] < 60 or pos[1] > GROUND:
                         pass                     # 顶部按钮区/地面下不画板
                     elif ed["tool"] == "plate":
@@ -3628,27 +4021,36 @@ def main():
                             ed.setdefault("cur", 0)
                         elif len(btns) > 2 and btns[2].collidepoint(pos):
                             mode = "settings"
-                            g["_set_dd"] = False
+                            g["_set_open"] = None
                 elif mode == "settings":
-                    _dd = g.get("_set_dd_rect")
-                    _opts = g.get("_set_opt_rects", {})
-                    if g.get("_set_dd"):
-                        hit = None
-                        for _li, _lr in _opts.items():
-                            if _lr.collidepoint(pos):
-                                hit = _li
+                    _dds = g.get("_set_dds", {})
+                    _opened = g.get("_set_open")
+                    _hit = None
+                    if _opened in _dds:
+                        for _oi, _or in g.get("_set_opt_rects", {}).items():
+                            if _or.collidepoint(pos):
+                                _hit = _oi
                                 break
-                        if hit is not None:
-                            _langs = crew_langs()
-                            if hit < len(_langs):
-                                settings["crew_lang"] = _langs[hit]
+                    if _hit is not None:
+                        _vals = _dds[_opened].get("values", [])
+                        if 0 <= _hit < len(_vals):
+                            if _opened == "lang":
+                                settings["lang"] = _vals[_hit]
+                                set_ui_lang(settings["lang"])
+                                pygame.display.set_caption(tr("window.title"))
+                            elif _opened == "crew":
+                                settings["crew_lang"] = _vals[_hit]
                                 g["crew_lang"] = settings["crew_lang"]
-                                save_settings(settings)
-                        g["_set_dd"] = False
-                    elif _dd and _dd.collidepoint(pos):
-                        g["_set_dd"] = True
+                            save_settings(settings)
+                        g["_set_open"] = None
                     else:
-                        g["_set_dd"] = False
+                        # 收起已展开的项; 若点中另一个下拉框则直接切换为展开它
+                        _now = None
+                        for _dk, _di in _dds.items():
+                            if _di["rect"].collidepoint(pos):
+                                _now = _dk
+                                break
+                        g["_set_open"] = _now
                 elif mode == "select":
                     rects = g.get("_select_rects", {})
                     picked = None
@@ -3713,12 +4115,22 @@ def main():
                         if not _ib.collidepoint(pos):
                             lv = levels[ed.get("cur", 0)]
                             if ed["rename"].strip():
-                                lv["name"] = ed["rename"].strip()[:6]
+                                lv["name"] = ed["rename"].strip()[:LEVEL_NAME_MAX]
                             ed["rename"] = None
                             ed["ime"] = ""
                             save_levels(levels)
                             ed["saved"] = 90
                             pygame.key.stop_text_input()
+                        continue
+                    # 厚度换算滑条: 点轨道/滑块 → 进入拖动, 立即按点击y设值
+                    if (abs(pos[0] - MM2PX_SLIDER_X) <= MM2PX_SLIDER_R + 6 and
+                            MM2PX_SLIDER_TOP - MM2PX_SLIDER_R - 4 <= pos[1] <=
+                            MM2PX_SLIDER_BOT + MM2PX_SLIDER_R + 4):
+                        _lv = levels[ed.get("cur", 0)]
+                        _frac = (MM2PX_SLIDER_BOT - pos[1]) / (MM2PX_SLIDER_BOT - MM2PX_SLIDER_TOP)
+                        _frac = max(0.0, min(1.0, _frac))
+                        _lv["mm2px"] = round(MM2PX_MIN + _frac * (MM2PX_MAX - MM2PX_MIN), 3)
+                        ed["mm2px_drag"] = True
                         continue
                     # 改名/删关/弹药按钮
                     if ed.get("ammo_open"):         # 弹药面板: 左点=加弹, 右点=删弹
@@ -3745,7 +4157,7 @@ def main():
                         ed.pop("ammo_drag", None)
                         continue
                     if g.get("_ed_rename") and g["_ed_rename"].collidepoint(pos):
-                        ed["rename"] = lv_name_safe(levels, ed.get("cur", 0))[:6]
+                        ed["rename"] = lv_name_safe(levels, ed.get("cur", 0))[:LEVEL_NAME_MAX]
                         ed["ime"] = ""               # 清组词缓冲
                         pygame.key.start_text_input()   # 开输入法: 改名可打中文
                         continue
@@ -3759,9 +4171,7 @@ def main():
                         continue
                     # 工具栏按钮(与绘制处 Rect(10+i*110, 80, 100, 28) 一致)
                     tool_hit = None
-                    for i, (_, key) in enumerate([("1 装甲", "plate"), ("2 BVVD", "pig"),
-                                                  ("3 弹药架", "rack"), ("4 钉子", "nail"),
-                                                  ("5 删除", "erase")]):
+                    for i, key in enumerate(("plate", "pig", "rack", "nail", "erase")):
                         if pygame.Rect(10 + i * 110, 80, 100, 28).collidepoint(pos):
                             tool_hit = key
                             break
@@ -3794,7 +4204,7 @@ def main():
                                 save_levels(levels)
                                 ed["cur"] = len(levels) - 1
                                 set_cur_level(len(levels) - 1)
-                                ed["slot_scroll"] = max(0, len(levels) - (W // 130 - 2))
+                                ed["slot_scroll"] = max(0, len(levels) - SLOT_VISIBLE)
                             elif pos[1] < 76 or pos[1] > GROUND:
                                 pass             # 顶部按钮区/地面下不画板
                             elif ed["tool"] == "plate":
@@ -3811,7 +4221,7 @@ def main():
                                                 for q in lv["pigs"]]
                                         snap = era_snap((lpx, lpy), lvps, lvpg,
                                                         ARMOR_ORDER[ed.get("arn", 0)],
-                                                        ed["T"])
+                                                        ed["T"], level_mm2px(lv))
                                         if snap is not None:
                                             lv["plates"].append(dict(snap, cx=snap["cx"] + RES_X,
                                                                      cy=snap["cy"] + RES_Y))
@@ -3854,7 +4264,8 @@ def main():
                                                 break
                                         else:
                                             for p in lv["plates"][:]:
-                                                if plate_point_hit(p, epx, epy):
+                                                if plate_point_hit(p, epx, epy,
+                                                                   mm2px=level_mm2px(lv)):
                                                     lv["plates"].remove(p)
                                                     break
             elif e.type == pygame.MOUSEMOTION:
@@ -3866,6 +4277,12 @@ def main():
                         d = math.hypot(dx, dy) or 1
                         k = min(d, MAX_DRAG) / d
                         b.x, b.y = ANCHOR[0] + dx * k, ANCHOR[1] + dy * k
+                elif mode == "edit" and ed.get("mm2px_drag"):
+                    mpx, mpy = to_logic(*e.pos)
+                    _lv = levels[ed.get("cur", 0)]
+                    _frac = (MM2PX_SLIDER_BOT - mpy) / (MM2PX_SLIDER_BOT - MM2PX_SLIDER_TOP)
+                    _frac = max(0.0, min(1.0, _frac))
+                    _lv["mm2px"] = round(MM2PX_MIN + _frac * (MM2PX_MAX - MM2PX_MIN), 3)
                 elif mode == "edit" and ed.get("drag"):
                     if len(ed["drag"]) == 4:
                         mpx, mpy = to_logic(*e.pos)     # 窗口坐标→画布坐标(1:1)
@@ -3884,6 +4301,10 @@ def main():
                             b.x, b.y = ANCHOR
                             b.state = "ready"
                         g["aim"] = None
+                elif mode == "edit" and ed.get("mm2px_drag"):
+                    ed["mm2px_drag"] = False
+                    save_levels(levels)
+                    ed["saved"] = 90
                 elif mode == "edit" and ed.get("drag"):
                     if len(ed["drag"]) < 4:
                         ed["drag"] = None
@@ -3927,50 +4348,77 @@ def main():
                 ed.pop("hover_show", None)
 
         if mode == "menu":
-            t1 = big.render("愤怒的3bm60", True, BLACK)
+            t1 = fit_surf(tr("menu.title"), big, 50, 860, BLACK, True)
             screen.blit(t1, t1.get_rect(center=(W // 2, 170)))
             btns = [pygame.Rect(W // 2 - 130, 280, 260, 54),
                     pygame.Rect(W // 2 - 130, 350, 260, 54),
                     pygame.Rect(W // 2 - 130, 420, 260, 54)]
-            for r_, txt, col in zip(btns, ("开始作战", "关卡设计", "设置"),
-                                    (YELLOW, (170, 220, 250), (220, 220, 220))):
+            for r_, _key, col in zip(btns, ("menu.start", "menu.editor", "menu.settings"),
+                                     (YELLOW, (170, 220, 250), (220, 220, 220))):
                 pygame.draw.rect(screen, col, r_, border_radius=10)
                 pygame.draw.rect(screen, BLACK, r_, 3, border_radius=10)
-                tt = mid.render(txt, True, BLACK)
-                screen.blit(tt, tt.get_rect(center=r_.center))
+                if _key == "menu.settings":
+                    # 设置按钮左侧加小齿轮, 文字和齿轮作为一组居中。
+                    _gr, _gap = 10, 8
+                    tt = fit_surf(tr(_key), mid, 22,
+                                  r_.w - 24 - (_gr * 2 + _gap), BLACK, True)
+                    _tw = _gr * 2 + _gap + tt.get_width()
+                    _gx = r_.centerx - _tw // 2 + _gr
+                    _draw_gear_icon(screen, _gx, r_.centery, _gr, BLACK, col)
+                    screen.blit(tt, tt.get_rect(midleft=(_gx + _gr + _gap, r_.centery)))
+                else:
+                    tt = fit_surf(tr(_key), mid, 22, r_.w - 24, BLACK, True)
+                    screen.blit(tt, tt.get_rect(center=r_.center))
             g["_menu_btns"] = btns
 
         elif mode == "settings":
-            t1 = big.render("设置", True, BLACK)
+            t1 = fit_surf(tr("settings.title"), big, 50, 860, BLACK, True)
             screen.blit(t1, t1.get_rect(center=(W // 2, 90)))
-            lbl = mid.render("成员组语音", True, BLACK)
-            screen.blit(lbl, (W // 2 - 200, 222))
-            _dd = pygame.Rect(W // 2 - 20, 214, 220, 40)
-            pygame.draw.rect(screen, PANEL, _dd, border_radius=6)
-            pygame.draw.rect(screen, BLACK, _dd, 2, border_radius=6)
             _langs = crew_langs()
-            _cur = settings.get("crew_lang", _langs[0] if _langs else "")
-            screen.blit(mid.render(_cur, True, BLACK), (_dd.x + 12, _dd.y + 7))
-            # 下拉箭头
-            _ax, _ay = _dd.right - 22, _dd.centery
-            pygame.draw.polygon(screen, BLACK, [(_ax - 7, _ay - 4), (_ax + 7, _ay - 4),
-                                                (_ax, _ay + 5)])
-            g["_set_dd_rect"] = _dd
+            # 语言选项直接取 UI_TEXT 的列名(按表中顺序), 加一列就自动多一个选项。
+            _rows = [
+                # “/language” 是写死的提示后缀, 不放进 UI_TEXT 语言包。
+                ("lang", tr("settings.language") + "/language", list(UI_TEXT),
+                 settings.get("lang", default_ui_lang()), 142),
+                ("crew", tr("settings.crew_voice"), list(_langs),
+                 settings.get("crew_lang", _langs[0] if _langs else ""), 214),
+            ]
+            g["_set_dds"] = {}
+            for _key, _label, _vals, _cur, _yy in _rows:
+                _dd = pygame.Rect(W // 2 - 20, _yy, 220, 40)
+                _lbl = fit_surf(_label, mid, 22, _dd.x - 30, BLACK, True)
+                screen.blit(_lbl, (_dd.x - 20 - _lbl.get_width(),
+                                   _dd.centery - _lbl.get_height() // 2))
+                pygame.draw.rect(screen, PANEL, _dd, border_radius=6)
+                pygame.draw.rect(screen, BLACK, _dd, 2, border_radius=6)
+                _shown = _cur if _cur in _vals else (_vals[0] if _vals else "")
+                _shown_s = fit_surf(_shown, mid, 22, _dd.w - 40, BLACK, True)
+                screen.blit(_shown_s, (_dd.x + 12, _dd.centery - _shown_s.get_height() // 2))
+                # 下拉箭头
+                _ax, _ay = _dd.right - 22, _dd.centery
+                pygame.draw.polygon(screen, BLACK, [(_ax - 7, _ay - 4), (_ax + 7, _ay - 4),
+                                                    (_ax, _ay + 5)])
+                g["_set_dds"][_key] = {"rect": _dd, "values": list(_vals), "cur": _cur}
+            # 展开的选项最后画, 盖在下面一行之上
+            _opened = g.get("_set_open")
             g["_set_opt_rects"] = {}
-            if g.get("_set_dd"):
+            if _opened in g["_set_dds"]:
+                _info = g["_set_dds"][_opened]
+                _dd = _info["rect"]
                 _oy = _dd.bottom + 4
-                for _li, _lg in enumerate(_langs):
+                for _li, _lg in enumerate(_info["values"]):
                     _or = pygame.Rect(_dd.x, _oy + _li * 38, _dd.w, 36)
-                    pygame.draw.rect(screen, YELLOW if _lg == _cur else (245, 245, 245),
+                    pygame.draw.rect(screen, YELLOW if _lg == _info["cur"] else (245, 245, 245),
                                      _or, border_radius=5)
                     pygame.draw.rect(screen, BLACK, _or, 1, border_radius=5)
-                    screen.blit(font.render(_lg, True, BLACK), (_or.x + 12, _or.y + 8))
+                    _ot = fit_surf(_lg, font, 18, _or.w - 24, BLACK, False)
+                    screen.blit(_ot, (_or.x + 12, _or.y + 8))
                     g["_set_opt_rects"][_li] = _or
-            tip = small.render("ESC返回主菜单", True, (90, 90, 90))
+            tip = fit_surf(tr("settings.back_hint"), small, 14, 860, (90, 90, 90))
             screen.blit(tip, tip.get_rect(center=(W // 2, H - 30)))
 
         elif mode == "select":
-            t1 = big.render("选择关卡", True, BLACK)
+            t1 = fit_surf(tr("select.title"), big, 50, 860, BLACK, True)
             screen.blit(t1, t1.get_rect(center=(W // 2, 80)))
             # 关卡卡牌(用户口径: 只写"1.名字", 不写详情/点击开始; 无新建按钮)。
             # 超过一屏可上下滚动(select_scroll=顶部可见卡号)
@@ -3988,7 +4436,8 @@ def main():
                 r_ = pygame.Rect(cx - card_w / 2, cy, card_w, card_h)
                 pygame.draw.rect(screen, YELLOW if i == cur_level else PANEL, r_, border_radius=10)
                 pygame.draw.rect(screen, BLACK, r_, 3, border_radius=10)
-                tt = mid.render(f"{i + 1}.{lv.get('name', '?')}", True, BLACK)
+                tt = fit_surf(f"{i + 1}.{lv.get('name', '?')}", mid, 22,
+                              card_w - 24, BLACK, True)
                 screen.blit(tt, (r_.x + 12, r_.y + 12))
                 g["_select_rects"][i] = r_
             if _max_off > 0:                            # 滚动条(右侧细条)
@@ -3996,7 +4445,7 @@ def main():
                 _sy = 200 + int((2 * (card_h + 24) - _sb) *
                                 (_sel_scroll / _max_off))
                 pygame.draw.rect(screen, (150, 150, 150), (W - 14, _sy, 4, _sb))
-            tip = small.render("点击关卡卡牌开始作战 · 滚轮翻页 · ESC返回主菜单", True, (90, 90, 90))
+            tip = fit_surf(tr("select.hint"), small, 14, 860, (90, 90, 90))
             screen.blit(tip, tip.get_rect(center=(W // 2, H - 30)))
 
         elif mode == "play":
@@ -4012,6 +4461,11 @@ def main():
                 for gy in range(0, GROUND, 60):
                     pygame.draw.circle(screen, GRID, (gx, gy), 2)
             pygame.draw.rect(screen, BROWN, (0, GROUND, W, H - GROUND))
+            # 发射架(与作战同款几何, 虚线绘制): 两条斜线 (ANCHOR±12, GROUND)→ANCHOR
+            for _lx0, _ly0, _lx1, _ly1 in (
+                    (ANCHOR[0] - 12, GROUND, ANCHOR[0], ANCHOR[1]),
+                    (ANCHOR[0] + 12, GROUND, ANCHOR[0], ANCHOR[1])):
+                _dash_line(screen, BLACK, (_lx0, _ly0), (_lx1, _ly1), 5, 8, 6)
             # 现有弹药架先画在最底层, 后续装甲与BVVD覆盖其上。
             for rk in lv.get("racks", []):
                 Rack(rk["cx"] + RES_X, rk["cy"] + RES_Y,
@@ -4019,13 +4473,15 @@ def main():
                      rk.get("size_h")).draw(screen)
             # 现有板/BVVD(用游戏同款绘制; 关卡900坐标→屏幕平移+RES_X/RES_Y)
             tmp_plates = [Plate(p["cx"] + RES_X, p["cy"] + RES_Y, p["ln"], p["t"],
-                                p.get("ang", 0), p.get("arn", "轧压均质"), p.get("eq"))
+                                p.get("ang", 0), p.get("arn", "轧压均质"), p.get("eq"),
+                                level_mm2px(lv))
                           for p in lv["plates"]]
             emx, emy = _LOGIC_MOUSE
             hover_i = -1
             if ed["tool"] == "erase":
                 for i, p in enumerate(lv["plates"]):
-                    if plate_point_hit(p, emx - RES_X, emy - RES_Y):
+                    if plate_point_hit(p, emx - RES_X, emy - RES_Y,
+                                       mm2px=level_mm2px(lv)):
                         hover_i = i     # 只高亮鼠标正压着的那一块
                         break
             for pl in tmp_plates:
@@ -4034,10 +4490,11 @@ def main():
                 tmp_plates[hover_i].draw(screen, small, hover=True)
                 # 厚度标注(鼠标右侧, 最上层): 材质名+最终等效穿深(只显结果, 橙字白描边)
                 _hp = tmp_plates[hover_i]
-                _lbl = f"{_hp.arn} {_hp.eff_ke():g}mm"
-                _lv = small.render(_lbl, True, C_HOVER)
+                _lbl = f"{armor_name(_hp.arn)} {_hp.eff_ke():g}mm"
+                _fitw = max(100, W - emx - 30)
+                _lv = fit_surf(_lbl, small, 14, _fitw, C_HOVER)
                 for _dx, _dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                    screen.blit(small.render(_lbl, True, (255, 255, 255)),
+                    screen.blit(fit_surf(_lbl, small, 14, _fitw, (255, 255, 255)),
                                 (emx + 16 + _dx, emy - 10 + _dy))
                 screen.blit(_lv, (emx + 16, emy - 10))
             for q in lv["pigs"]:
@@ -4067,28 +4524,31 @@ def main():
                     pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1), 2)
                     pygame.draw.circle(screen, C_ORANGE, (round(sx0), round(sy0)), 4)
                     pygame.draw.circle(screen, C_ORANGE, (round(sx1), round(sy1)), 4)
-                    info = small.render(
-                        f"装药{ed['charge_g']:g}g {rw:.0f}×{rh:.0f}px", True, C_ORANGE)
+                    info = fit_surf(tr("editor.drag_charge").format(
+                        g=ed["charge_g"], w=rw, h=rh), small, 14, 300, C_ORANGE)
                     screen.blit(info, (max(sx0, sx1) + 12, min(sy0, sy1) - 24))
                 else:
                     pygame.draw.line(screen, C_ORANGE, (sx0, sy0), (sx1, sy1),
                                      max(2, int(round(plate_disp_w(
-                                         dict(t=ed["T"], arn=ARMOR_ORDER[ed.get("arn", 0)]))))))
+                                         dict(t=ed["T"], arn=ARMOR_ORDER[ed.get("arn", 0)]),
+                                         level_mm2px(lv))))))
                     pygame.draw.circle(screen, C_ORANGE, (sx0, sy0), 5)
                     ln = round(math.hypot(x1 - x0, y1 - y0))
                     ang = round(math.degrees(math.atan2(y1 - y0, x1 - x0)))
-                    info = small.render(f"长{ln}px 厚{ed['T']}mm 角{ang}°", True, C_ORANGE)
+                    info = fit_surf(tr("editor.drag_plate").format(
+                        ln=ln, t=ed["T"], ang=ang), small, 14, 300, C_ORANGE)
                     screen.blit(info, (sx1 + 12, sy1 - 24))
             # 工具栏
-            tools = [("1 装甲", "plate"), ("2 BVVD", "pig"), ("3 弹药架", "rack"),
-                     ("4 钉子", "nail"), ("5 删除", "erase")]
-            for i, (txt, key) in enumerate(tools):
+            tools = [("editor.tool_armor", "plate"), ("editor.tool_bvvd", "pig"),
+                     ("editor.tool_ammo_rack", "rack"), ("editor.tool_nail", "nail"),
+                     ("editor.tool_delete", "erase")]
+            for i, (_key, key) in enumerate(tools):
                 r_ = pygame.Rect(10 + i * 110, 80, 100, 28)
                 cur = ed["tool"] == key
                 pygame.draw.rect(screen, YELLOW if cur else (200, 200, 200),
                                  r_, border_radius=6)
                 pygame.draw.rect(screen, BLACK, r_, 2, border_radius=6)
-                tt = small.render(txt, True, BLACK)
+                tt = fit_surf(tr(_key), small, 14, r_.w - 8, BLACK)
                 screen.blit(tt, tt.get_rect(center=r_.center))
             # 材质选择条(装甲工具激活时): 横向滚动, 鼠标在条上滚轮横移
             if ed["tool"] == "plate":
@@ -4105,7 +4565,7 @@ def main():
                     pygame.draw.rect(screen, (250, 230, 120) if cur else ARMORS[nm]["color"],
                                      mr, border_radius=5)
                     pygame.draw.rect(screen, BLACK, mr, 1, border_radius=5)
-                    mt = small.render(nm, True, BLACK)
+                    mt = fit_surf(armor_name(nm), small, 14, mr.w - 8, BLACK)
                     screen.blit(mt, mt.get_rect(center=mr.center))
                     g["_ed_mats"][mi] = mr
                 if ARMOR_ORDER[ed.get("arn", 0)] == "爆反":
@@ -4117,31 +4577,32 @@ def main():
                                  y=(q["y"] - RES_Y) if q.get("y") is not None else None)
                             for q in lv["pigs"]]
                     snap = era_snap((emx - RES_X, emy - RES_Y), lvps, lvpg,
-                                    "爆反", ed["T"])
+                                    "爆反", ed["T"], level_mm2px(lv))
                     if snap is not None:
                         demo = Plate(snap["cx"] + RES_X, snap["cy"] + RES_Y,
                                      snap["ln"], snap["t"], snap["ang"], "爆反",
-                                     snap.get("eq"))
+                                     snap.get("eq"), level_mm2px(lv))
                         demo.draw(screen, small)
                     else:
-                        screen.blit(small.render("✕ 只能贴在装甲板或BVVD上", True, C_RED),
-                                    (emx + 14, emy - 24))
+                        screen.blit(fit_surf(tr("editor.era_invalid"), small, 14,
+                                             500, C_RED), (emx + 14, emy - 24))
             # 参数读出(装甲=右上角只显等效厚度; 材质名已在下方材质条里)
             if ed["tool"] == "plate":
-                prm = f"T={ed['T']}mm"
-                _pt = font.render(prm, True, BLACK)
+                prm = tr("editor.thickness_readout").format(t=ed["T"])
+                _pt = fit_surf(prm, font, 18, 400, BLACK)
                 screen.blit(_pt, _pt.get_rect(topright=(W - 10, 116)))
             elif ed["tool"] == "rack":
-                prm = f"装药量={ed['charge_g']:g}g"
-                screen.blit(font.render(prm, True, BLACK), (10, 116))
+                prm = tr("editor.charge_readout").format(g=ed["charge_g"])
+                screen.blit(fit_surf(prm, font, 18, 860, BLACK), (10, 116))
             elif ed["tool"] == "nail":
-                prm = "钉子: 点击放置 · 钉住经过该点的装甲/弹药架(对BVVD无效)"
-                screen.blit(font.render(prm, True, BLACK), (10, 116))
+                prm = tr("editor.nail_hint")
+                screen.blit(fit_surf(prm, font, 18, 860, BLACK), (10, 116))
             else:
-                prm = f"BVVD半径 r={ed['r']}"
-                screen.blit(font.render(prm, True, BLACK), (10, 116))
-            # 关卡槽位按钮(横向滚动: ed["slot_scroll"]=最左可见槽位; 关卡数无上限)
-            _sv = W // 130 - 2                     # 可视槽位数(留右侧空隙)
+                prm = tr("editor.bvvd_radius").format(r=ed["r"])
+                screen.blit(fit_surf(prm, font, 18, 860, BLACK), (10, 116))
+            # 关卡槽位按钮: 窗口宽=4.2个槽位。完整显示4个; 还有前后关卡时
+            # 在窗口边缘露出下一/上一槽的一小条(可点, 点中后自动滚到完整可见)。
+            _sv = SLOT_VISIBLE
             ed["slot_scroll"] = max(0, min(ed.get("slot_scroll", 0),
                                            max(0, len(levels) - _sv)))
             # 当前关卡变化(切关/新建/删关)且滚出可视区时才自动跟随;
@@ -4153,44 +4614,50 @@ def main():
                     ed["slot_scroll"] = _ec
                 elif _ec >= ed["slot_scroll"] + _sv:
                     ed["slot_scroll"] = _ec - _sv + 1
+            # 槽位条像素偏移: 正常每页移动一个槽距; 最后一页夹到最右, 左边自然露出前一槽。
+            _slot_max_off = max(0, (len(levels) - 1) * SLOT_PITCH + SLOT_W - SLOT_VIEW_W)
+            _slot_off = min(ed["slot_scroll"] * SLOT_PITCH, _slot_max_off)
+            _slot_clip = pygame.Rect(10, 10, SLOT_VIEW_W, 30)
+            screen.set_clip(_slot_clip)
             g["_ed_slots"] = {}
             for i, l in enumerate(levels):
-                if i < ed["slot_scroll"] or i >= ed["slot_scroll"] + _sv:
+                r_ = pygame.Rect(10 + i * SLOT_PITCH - _slot_off, 10, SLOT_W, 30)
+                _vis = r_.clip(_slot_clip)
+                if _vis.w <= 0:
                     continue
-                r_ = pygame.Rect(10 + (i - ed["slot_scroll"]) * 130, 10, 120, 30)
                 cur = i == ed.get("cur", 0)
                 pygame.draw.rect(screen, YELLOW if cur else (220, 220, 220), r_, border_radius=6)
                 pygame.draw.rect(screen, BLACK, r_, 2, border_radius=6)
-                tt = small.render(f"{i + 1}.{l.get('name', '')[:8]}", True, BLACK)
+                tt = fit_surf(f"{i + 1}.{l.get('name', '')}", small, 14,
+                              r_.w - 12, BLACK)
                 screen.blit(tt, (r_.x + 6, r_.y + 6))
-                g["_ed_slots"][i] = r_
-            # 新建按钮固定在4个可视槽右侧(不随关卡数右移, 关卡数无上限)
-            _nx = 10 + _sv * 130
-            r_ = pygame.Rect(_nx, 10, 60, 30)
+                g["_ed_slots"][i] = _vis
+            screen.set_clip(None)
+            # 新建按钮固定在4.2个槽位窗口右侧(不随关卡数右移, 关卡数无上限)
+            _nx = 10 + SLOT_VIEW_W + 10
+            r_ = pygame.Rect(_nx, 10, 80, 30)
             pygame.draw.rect(screen, (200, 230, 200), r_, border_radius=6)
             pygame.draw.rect(screen, BLACK, r_, 2, border_radius=6)
-            tt = small.render("＋新建", True, BLACK)
-            screen.blit(tt, (r_.x + 6, r_.y + 6))
+            tt = fit_surf(tr("editor.new"), small, 14, r_.w - 12, BLACK)
+            screen.blit(tt, tt.get_rect(center=r_.center))
             g["_ed_new"] = r_
             if ed["saved"] > 0:
                 ed["saved"] -= 1
-                screen.blit(mid.render("已保存", True, (30, 140, 50)), (W - 120, 12))
+                _saved_txt = fit_surf(tr("editor.saved"), mid, 22, 300,
+                                      (30, 140, 50), True)
+                screen.blit(_saved_txt, (W - 10 - _saved_txt.get_width(), 46))
             # 改名/删关/弹药按钮(第二行, 槽位行下方)
-            _rb = pygame.Rect(10, 46, 56, 26)
-            _db = pygame.Rect(72, 46, 56, 26)
-            _ab = pygame.Rect(134, 46, 56, 26)
-            pygame.draw.rect(screen, (200, 220, 250), _rb, border_radius=6)
-            pygame.draw.rect(screen, BLACK, _rb, 2, border_radius=6)
-            screen.blit(small.render("改名", True, BLACK),
-                        (_rb.x + 8, _rb.y + 5))
-            pygame.draw.rect(screen, (250, 200, 200), _db, border_radius=6)
-            pygame.draw.rect(screen, BLACK, _db, 2, border_radius=6)
-            screen.blit(small.render("删关", True, BLACK),
-                        (_db.x + 8, _db.y + 5))
-            pygame.draw.rect(screen, (210, 240, 210), _ab, border_radius=6)
-            pygame.draw.rect(screen, BLACK, _ab, 2, border_radius=6)
-            screen.blit(small.render("弹药", True, BLACK),
-                        (_ab.x + 8, _ab.y + 5))
+            _rb = pygame.Rect(10, 46, 76, 26)
+            _db = pygame.Rect(92, 46, 76, 26)
+            _ab = pygame.Rect(174, 46, 76, 26)
+            for _br, _bkey, _bcol in (
+                    (_rb, "editor.rename", (200, 220, 250)),
+                    (_db, "editor.delete_level", (250, 200, 200)),
+                    (_ab, "editor.ammo", (210, 240, 210))):
+                pygame.draw.rect(screen, _bcol, _br, border_radius=6)
+                pygame.draw.rect(screen, BLACK, _br, 2, border_radius=6)
+                _bt = fit_surf(tr(_bkey), small, 14, _br.w - 16, BLACK)
+                screen.blit(_bt, _bt.get_rect(center=_br.center))
             g["_ed_rename"] = _rb
             g["_ed_del"] = _db
             g["_ed_ammo"] = _ab
@@ -4201,8 +4668,8 @@ def main():
                 _pan = pygame.Rect(W // 2 - 320, 80, 640, 420)
                 pygame.draw.rect(screen, PANEL, _pan, border_radius=8)
                 pygame.draw.rect(screen, BLACK, _pan, 3, border_radius=8)
-                screen.blit(font.render("左: 全部弹种(点击=加入右舱1发) · 右: 本关弹舱(点击=移除) · 滚轮滚动",
-                                        True, BLACK), (_pan.x + 14, _pan.y + 8))
+                screen.blit(fit_surf(tr("editor.ammo_help"), font, 18,
+                                     _pan.w - 28, BLACK), (_pan.x + 14, _pan.y + 8))
                 # 左栏: 全部弹种(每种一行, 显示右舱已有数量; 可滚动)
                 _LX, _LY, _LW, _LH = _pan.x + 14, _pan.y + 36, 300, _pan.h - 60
                 pygame.draw.rect(screen, (245, 245, 245), (_LX, _LY, _LW, _LH), border_radius=6)
@@ -4225,7 +4692,8 @@ def main():
                     _icn = MINI.get(_dd["name"])
                     if _icn:
                         screen.blit(_icn, _icn.get_rect(midleft=(_row.x + 3, _row.centery)))
-                    screen.blit(font.render(_dd["name"], True, BLACK),
+                    screen.blit(fit_surf(_dd["name"], font, 18,
+                                         _LW - 36 - 52, BLACK),
                                 (_row.x + 36, _row.y + 4))
                     if _cnt.get(_dd["name"]):
                         screen.blit(font.render(f"×{_cnt[_dd['name']]}", True, C_RED),
@@ -4241,7 +4709,8 @@ def main():
                 _RW, _RH = 300, _pan.h - 60
                 pygame.draw.rect(screen, (230, 240, 250), (_RX, _RY, _RW, _RH), border_radius=6)
                 pygame.draw.rect(screen, (160, 160, 160), (_RX, _RY, _RW, _RH), 1, border_radius=6)
-                screen.blit(small.render(f"本关弹舱 ×{len(_bay)}(点击移除)", True, (90, 90, 90)),
+                screen.blit(fit_surf(tr("editor.bay_header").format(n=len(_bay)),
+                                     small, 14, _RW - 16, (90, 90, 90)),
                             (_RX + 8, _RY + 4))
                 _bay_h = max(1, len(_bay)) * 30
                 _boff = max(0, _bay_h - _RH + 30)
@@ -4253,15 +4722,16 @@ def main():
                     if _cell.bottom < _RY + 24 or _cell.top > _RY + _RH:
                         continue
                     _dd = SHELL_DICT.get(_nm)
-                    _gone = _dd is None       # 弹种已从shells.csv删除: 灰显仍可点删
+                    _gone = _dd is None       # 弹种已从data/shells.csv删除: 灰显仍可点删
                     pygame.draw.rect(screen, (225, 225, 225) if _gone else (200, 235, 200),
                                      _cell, border_radius=5)
                     pygame.draw.rect(screen, BLACK, _cell, 1, border_radius=5)
                     _icn = MINI.get(_nm)
                     if _icn:
                         screen.blit(_icn, _icn.get_rect(midleft=(_cell.x + 3, _cell.centery)))
-                    _nm_txt = f"{_bi + 1}.{_nm}" + ("(已删除弹种)" if _gone else "")
-                    screen.blit(small.render(_nm_txt, True, (150, 150, 150) if _gone else BLACK),
+                    _nm_txt = f"{_bi + 1}.{_nm}" + (tr("editor.deleted_shell") if _gone else "")
+                    screen.blit(fit_surf(_nm_txt, small, 14, _RW - 16 - 36 - 8,
+                                         (150, 150, 150) if _gone else BLACK),
                                 (_cell.x + 36, _cell.y + 5))
                     g["_ed_bay_rows"][_bi] = _cell
                 if _boff > 0:
@@ -4269,25 +4739,28 @@ def main():
                     _sbx = min(ed["bay_scroll"] / _boff, 1.0)
                     pygame.draw.rect(screen, (150, 150, 150),
                                      (_RX + _RW - 3, _RY + int((_RH - _sb) * _sbx), 3, _sb))
-                screen.blit(small.render("点左加弹 · 点右删弹 · 出战弹药=弹舱实载", True,
-                                        (120, 120, 120)),
+                screen.blit(fit_surf(tr("editor.ammo_footer"), small, 14,
+                                     _pan.w - 28, (120, 120, 120)),
                             (_pan.x + 14, _pan.bottom - 22))
                 # ---- 悬停信息卡: 左栏弹种上停≥2秒弹出, 移开即消失 ----
                 _hs = ed.get("hover_show")
                 if _hs is not None and 0 <= _hs < len(SHELLS):
                     _dd = SHELLS[_hs]
                     _lines = [f"{_dd['name']} ({_dd['typ']})",
-                              f"初速: {_dd['v0']}" + (f" · 装药: {_dd['fill']:g}kg"
-                                                      if _dd["fill"] else "")]
+                              tr("hover.speed").format(v0=_dd["v0"])
+                              + (tr("hover.filler").format(fill=_dd["fill"])
+                                 if _dd["fill"] else "")]
                     if _dd["pen"] is not None:
-                        _lines.append(f"动能穿深: {_dd['pen']:g}mm")
+                        _lines.append(tr("hover.kinetic_pen").format(pen=_dd["pen"]))
                     if _dd["jet_pen"] is not None:
-                        _lines.append(f"爆炸穿深: {_dd['jet_pen']:g}mm")
+                        _lines.append(tr("hover.explosive_pen").format(jet=_dd["jet_pen"]))
                     if _dd["blast"]:
-                        _lines.append(f"爆炸半径: {_dd['blast'] / PX_PER_M:g}m")
-                    _lines += _dd["trait"].replace("特性: ", "特性: ").split("·")[0:1]
+                        _lines.append(tr("hover.blast_radius").format(
+                            r=_dd["blast"] / PX_PER_M))
+                    _lines += [(tr("detail.trait_label") + shell_trait(_dd)).split("·")[0]]
                     # 尺寸随内容变化: 宽=最长行(略小于右栏300), 高=行数×20
-                    _tw = min(292, max(font.size(l)[0] for l in _lines) + 16)
+                    _tw = min(292, max(fit_font(l, 14, 276).size(l)[0]
+                                       for l in _lines) + 16)
                     _th = len(_lines) * 20 + 10
                     _tx = _RX + (_RW - _tw) // 2        # 中心对齐右栏正中
                     _ty = _RY + _RH // 2 - _th // 2
@@ -4296,7 +4769,8 @@ def main():
                     pygame.draw.rect(screen, BLACK, _tip, 2, border_radius=8)
                     _yy = _ty + 6
                     for _ln in _lines:
-                        screen.blit(small.render(_ln, True, BLACK), (_tx + 8, _yy))
+                        screen.blit(fit_surf(_ln, small, 14, _tw - 16, BLACK),
+                                    (_tx + 8, _yy))
                         _yy += 20
             # 改名输入框(组词中的拼音灰显在已上屏字后, 光标跟随)
             if ed.get("rename") is not None:
@@ -4305,14 +4779,17 @@ def main():
                 pygame.draw.rect(screen, YELLOW if (pygame.time.get_ticks() // 500) % 2
                                  else BLACK, _ib, 2, border_radius=6)
                 _ime = ed.get("ime", "")
-                screen.blit(font.render(ed["rename"], True, BLACK),
-                            (_ib.x + 8, _ib.y + 8))
-                _cur_x = _ib.x + 8 + font.size(ed["rename"])[0]
+                # 输入框同样按框宽自动缩字(含输入法组词), 并给光标留出空间。
+                _inp_font = fit_font(ed["rename"] + _ime, 18, _ib.w - 24)
+                _inp_y = _ib.centery - _inp_font.get_height() // 2
+                _inp_img = _inp_font.render(ed["rename"], True, BLACK)
+                screen.blit(_inp_img, (_ib.x + 8, _inp_y))
+                _cur_x = _ib.x + 8 + _inp_img.get_width()
                 if _ime:                        # 输入法组词中的拼音(未上屏)灰显
-                    _it = font.render(_ime, True, (150, 150, 150))
-                    screen.blit(_it, (_cur_x, _ib.y + 8))
+                    _it = _inp_font.render(_ime, True, (150, 150, 150))
+                    screen.blit(_it, (_cur_x, _inp_y))
                     _cur_x += _it.get_width()
-                screen.blit(font.render("|", True, BLACK), (_cur_x, _ib.y + 8))
+                screen.blit(_inp_font.render("|", True, BLACK), (_cur_x, _inp_y))
                 # 候选窗锚到输入框: SDL开SDL_IME_SHOW_UI后由系统画在光标处
                 # (set_text_input_rect要窗口物理坐标: 缩放居中模式下换算)
                 if WIN_W == W and WIN_H == H:
@@ -4322,12 +4799,31 @@ def main():
                     pygame.key.set_text_input_rect(pygame.Rect(
                         round(_ib.x * _k) + _ox, round(_ib.y * _k) + _oy,
                         round(_ib.w * _k), round(_ib.h * _k)))
-                screen.blit(small.render("输入新关卡名(最多6字) · 回车确认 · ESC取消", True, (90, 90, 90)),
+                screen.blit(fit_surf(tr("editor.rename_hint").format(n=LEVEL_NAME_MAX),
+                                     small, 14,
+                                     620, (90, 90, 90)),
                             (_ib.x, _ib.y + 40))
-            help1 = small.render("装甲工具: 点材质条选类型 · 装甲板类拖拽画 · 爆反点击贴附(贴装甲板/BVVD表面) · 1/2/3/4/5切工具", True, BLACK)
-            help2 = small.render("弹药架: 拉斜对角放置 · 滚轮调装药量 · 钉子: 点击放置(钉住经过该点的装甲/弹药架, 对BVVD无效) · S 保存 · X 清空 · ESC返回", True, BLACK)
+            help1 = fit_surf(tr("editor.help_armor"), small, 14, 760, BLACK)
+            help2 = fit_surf(tr("editor.help_other"), small, 14, 760, BLACK)
             screen.blit(help1, (96, H - 52))     # 让开左下角返回按钮
             screen.blit(help2, (96, H - 28))
+            # 厚度换算滑条(最左侧竖直, 圆形滑块): 上端=MM2PX_MAX, 下端=MM2PX_MIN
+            # 画在最上层, 不被板/BVVD/弹药面板遮挡
+            _k = level_mm2px(lv)
+            _trk_h = MM2PX_SLIDER_BOT - MM2PX_SLIDER_TOP
+            pygame.draw.rect(screen, (110, 110, 110),
+                             (MM2PX_SLIDER_X - 3, MM2PX_SLIDER_TOP, 6, _trk_h),
+                             border_radius=3)
+            _frac = (_k - MM2PX_MIN) / (MM2PX_MAX - MM2PX_MIN)
+            _knob_y = MM2PX_SLIDER_BOT - _frac * _trk_h
+            pygame.draw.circle(screen, C_ORANGE,
+                               (MM2PX_SLIDER_X, round(_knob_y)), MM2PX_SLIDER_R)
+            pygame.draw.circle(screen, BLACK,
+                               (MM2PX_SLIDER_X, round(_knob_y)), MM2PX_SLIDER_R, 2)
+            _slbl = fit_surf(f"{_k:.2f}", small, 12, 60, BLACK)
+            screen.blit(_slbl, _slbl.get_rect(center=(MM2PX_SLIDER_X, MM2PX_SLIDER_TOP - 12)))
+            _slbl2 = fit_surf("mm→px", small, 11, 60, (90, 90, 90))
+            screen.blit(_slbl2, _slbl2.get_rect(center=(MM2PX_SLIDER_X, MM2PX_SLIDER_BOT + 16)))
 
         # 右下角BGM音符开关(全模式常驻)
         if mode != "play":               # play模式在handle_play里已画(盖在胜负层上)
@@ -4355,18 +4851,45 @@ def main():
 
 
 
-def plate_disp_w(p):
+def _dash_line(surf, color, p0, p1, width=2, dash=8, gap=6):
+    """在surf上从p0到p1画虚线(段长dash, 间隔gap, 线宽width)。"""
+    x0, y0 = p0
+    x1, y1 = p1
+    d = math.hypot(x1 - x0, y1 - y0)
+    if d <= 0:
+        return
+    ux, uy = (x1 - x0) / d, (y1 - y0) / d
+    t = 0.0
+    while t < d:
+        e = min(t + dash, d)
+        pygame.draw.line(surf, color,
+                         (round(x0 + ux * t), round(y0 + uy * t)),
+                         (round(x0 + ux * e), round(y0 + uy * e)), width)
+        t += dash + gap
+
+
+def level_mm2px(level):
+    """关卡装甲换算系数(mm→px): 缺省/非法回退全局默认 MM2PX, 夹在滑条范围 [0.01, 0.3]。"""
+    try:
+        v = float(level.get("mm2px", MM2PX))
+    except (TypeError, ValueError):
+        v = MM2PX
+    return max(MM2PX_MIN, min(MM2PX_MAX, v))
+
+
+def plate_disp_w(p, mm2px=None):
     """关卡板dict的显示/碰撞厚度(px): 与Plate.__init__同口径 —
-    倍率型 = t×mul, *固定型 = 固定mm; 再×MM2PX。"""
+    倍率型 = t×mul, *固定型 = 固定mm; 再×本关换算系数(缺省=全局MM2PX)。"""
     ar = ARMORS.get(p.get("arn", "轧压均质"), ARMORS["轧压均质"])
     if ar["mul_fixed"] is not None:
         disp_mm = ar["mul_fixed"]
     else:
         disp_mm = p.get("t", 0) * ar["mul"]
-    return max(2.0, disp_mm * MM2PX)
+    k = MM2PX if mm2px is None else mm2px
+    return max(2.0, disp_mm * k)
 
 
-def plate_point_hit(p, px, py, pad=6.0):
+def plate_point_hit(p, px, py, pad=6.0, mm2px=None):
     """鼠标逻辑坐标是否点在关卡板dict的板体矩形内(旋转AABB, 板局部坐标判定)。
     悬停高亮与删除命中共用此判定, 保证点哪块高亮哪块、删哪块。"""
     a = math.radians(p.get("ang", 0))
@@ -4374,7 +4897,7 @@ def plate_point_hit(p, px, py, pad=6.0):
     dx, dy = px - p["cx"], py - p["cy"]
     lx = dx * ca + dy * sa          # 板局部: 沿长轴
     ly = -dx * sa + dy * ca         # 板局部: 沿法向(厚)
-    w = plate_disp_w(p)             # 与Plate.w同款(含倍率/固定厚)
+    w = plate_disp_w(p, mm2px)      # 与Plate.w同款(含倍率/固定厚)
     return abs(lx) <= p["ln"] / 2 + pad and abs(ly) <= w / 2 + pad
 
 
@@ -4403,18 +4926,20 @@ def plate_end_xy(p):
 
 
 ERA_LN = 34          # 爆反块边长(px, ≈BVVD头一半: r=18的头直径36的一半)
-ERA_BODY_MM = 50     # 爆反块体几何厚度(mm): 与armors.csv爆反*50固定块体一致; 滚轮调的"等效厚度"不改块体
+ERA_BODY_MM = 50     # 爆反块体几何厚度(mm): 与data/armors.csv爆反*50固定块体一致; 滚轮调的"等效厚度"不改块体
 ERA_T_DEFAULT = 30   # 爆反默认等效厚度mm(滚轮可调, 只进判定eq字段不进块体t)
 ERA_GAP = 2          # 爆反块之间最小间距(px)
 
 
-def era_snap(pos, plates, pigs, arn="爆反", T=None):   # T=滚轮等效厚度, 存eq字段
+def era_snap(pos, plates, pigs, arn="爆反", T=None, mm2px=None):   # T=滚轮等效厚度, 存eq字段
     """爆反块吸附放置: 找鼠标附近可贴附的表面 → 返回关卡板dict或None。
     贴钢板: 中心吸附到板长轴上最近点, 角度=板角(严格平行); 沿板长轴错开已有块。
     贴BVVD头: 中心吸附到圆周上(头的外侧), 切向角度=圆周切向。
     块体几何厚度固定ERA_BODY_MM(外观); 滚轮调的T存进eq字段=判定用等效厚度。
+    mm2px=本关换算系数(缺省=全局MM2PX)。
     都贴不上 → None(悬空爆反不允许)。"""
     px, py = pos
+    k = MM2PX if mm2px is None else mm2px
     best = None
     # ---- 吸附到钢板 ----
     for p in plates:
@@ -4434,8 +4959,8 @@ def era_snap(pos, plates, pigs, arn="爆反", T=None):   # T=滚轮等效厚度,
             side = (ox * ca + oy * sa) * 0 + (-ox * sa + oy * ca)   # 局部法向分量
             off = 1 if side > 0 else -1
             nrm = (-sa, ca)
-            host_hw = plate_disp_w(p) / 2.0                   # 宿主板半厚(px, 与Plate.w同口径)
-            era_hw = ERA_BODY_MM * MM2PX / 2.0                # 爆反块体半厚(px)
+            host_hw = plate_disp_w(p, k) / 2.0                # 宿主板半厚(px, 与Plate.w同口径)
+            era_hw = ERA_BODY_MM * k / 2.0                    # 爆反块体半厚(px)
             bx, by = cxp + nrm[0] * off * (host_hw + era_hw), \
                 cyp + nrm[1] * off * (host_hw + era_hw)
             best = (d, dict(cx=round(bx, 1), cy=round(by, 1), ln=ERA_LN,
@@ -4450,7 +4975,7 @@ def era_snap(pos, plates, pigs, arn="爆反", T=None):   # T=滚轮等效厚度,
         if q["r"] * 0.7 < d < q["r"] + 24:
             ang_p = math.atan2(py - qy, px - qx)      # 圆心→鼠标方向
             # 贴外表面: BVVD圆周(r) + 爆反块体半厚
-            era_hw = ERA_BODY_MM * MM2PX / 2.0
+            era_hw = ERA_BODY_MM * k / 2.0
             bx = qx + math.cos(ang_p) * (q["r"] + era_hw)
             by = qy + math.sin(ang_p) * (q["r"] + era_hw)
             tang = math.degrees(ang_p) + 90           # 切向

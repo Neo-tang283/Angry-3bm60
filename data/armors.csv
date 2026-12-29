@@ -1,0 +1,36 @@
+﻿# 愤怒的3bm60 装甲类型数据表 (UTF-8 带 BOM)
+# Angry 3bm60 armour-type data table (UTF-8 with BOM)
+"# 每行一种装甲类型, 字段用逗号分隔; # 开头为注释行"
+"# One armour type per row, comma-separated; lines starting with # are comments."
+# 字段说明 / Field descriptions:
+"#   name        内部名称(唯一主键; 存档/关卡/代码逻辑都用它, 不随语言变)"
+#               Internal name (unique key; used by saves/levels/code logic and never changes with language).
+"#   mul         厚度倍率: 实际(显示)厚度 = 倍率 × 动能等效厚度; 带*前缀=不参与计算, 实际(显示)厚度固定为该数值(mm)"
+#               Thickness multiplier: displayed thickness = multiplier × kinetic-equivalent thickness; a leading * means fixed displayed thickness in mm (not used in calculations).
+"#   color       绘制颜色(R,G,B)"
+"#               Draw colour (R,G,B)."
+"#   hits        剩余受击次数: -1=无限, 1=被打一次就炸飞(爆反), N=还能挨N次; 0=已消失(表里不填0)"
+"#               Remaining hits: -1=infinite, 1=destroyed by one hit (ERA), N=survives N hits; 0=already gone (do not put 0 in the table)."
+"#   snap        是否吸附: 1=贴附在宿主表面随宿主动(爆反), 0=正常坠落"
+"#               Attach to host: 1=sticks to the host and moves with it (ERA), 0=falls normally."
+#   ke_pen      动能穿深等效(mm): 动能弹击穿判定/逐层扣减用此值(NULL=跟随滚轮等效)
+#               Kinetic penetration equivalent (mm): used for kinetic penetration and layer-by-layer subtraction (NULL=use the wheel-set equivalent).
+"#   he_pen      爆炸穿深等效倍数: 爆炸等效(mm) = 动能等效 × 此倍数; NULL(空)=与动能等效相同(倍数1); 爆反=5, 木头=0.1(基本不挡爆炸)"
+"#               Explosive penetration multiplier: explosive equivalent (mm) = kinetic equivalent × this value; NULL=1; ERA=5, wood=0.1 (almost no blast protection)."
+#   trait       特性一句话(暂保留中文数据)
+#               One-line trait (Chinese data kept for now).
+#   intro       介绍(用 | 分行; 暂保留中文数据)
+#               Description (lines separated by |; Chinese data kept for now).
+#   zh          中文显示名
+#               Chinese display name.
+#   ru          俄语显示名
+#               Russian display name.
+#   en          英语显示名
+#               English display name.
+# 语言显示名: 程序按当前界面语言代码(zh/en/ru)从对应列取名字; 内部 name 键保持不变。
+# Localized display names: the program picks the column matching the current UI language code (zh/en/ru); the internal name key never changes.
+name,mul,color,hits,snap,ke_pen,he_pen,trait,intro,zh,ru,en
+轧压均质,0.9,"95,100,110",-1,0,NULL,NULL,轧压均质装甲钢 · 倍率0.9,"轧制均质装甲钢(RHA), 厚度倍率0.9。",轧压均质,Катаная броня,RHA
+铸造,1,"135,138,148",-1,0,NULL,NULL,铸造装甲 · 倍率1.0,"铸造装甲, 厚度倍率1.0。",铸造,Литая броня,Cast Armor
+木头,10,"120,75,35",-1,0,NULL,0.1,木质装甲 · 倍率10 · 爆炸等效×0.1,"木头: 厚度倍率10, 同等效下实际厚度是钢的10倍。",木头,Дерево,Wood
+爆反,*50,"0,90,0",1,1,NULL,5,接触即报废 · 贴附不下坠,"爆炸反应装甲(ERA)块: 块体固定50mm不随等效变, 被任何弹种命中即引爆自身报废。",爆反,ДЗ,ERA
