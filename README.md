@@ -1,7 +1,10 @@
 # Angry-3bm60
+
+<details open>
+<summary>中文</summary>
+
 把炮弹装进弹弓，对准BVVD的脸——用战雷玩家最熟悉的物理，发泄最朴素的愤怒。这是一款炮弹打击BVVD的泄愤小游戏，灵感来自愤怒的小鸟，讽刺拉满，怒火管够。
 
-# 愤怒的3bm60
 ## 快速开始
 
 **方式一:exe(免安装)**
@@ -181,3 +184,192 @@ pic/                   图标资源
 sound/                 BGM 与音效(sound/crew/<语种>/ 成员组语音: de/en/ru)
 font/                  字体
 ```
+
+</details>
+
+<details>
+<summary>English</summary>
+
+Load a shell into the slingshot and aim it at BVVD's face — using the physics War Thunder players know best to vent the most primal anger. This is a stress-relief game about hitting BVVD with shells, inspired by Angry Birds, packed with satire and plenty of rage.
+
+## Quick Start
+
+**Option 1: exe (no install)**
+
+Copy the whole `dist/angry3bm60/` folder and double-click `angry3bm60.exe` inside it.
+The exe needs these data files next to it: `data/` (`shells.csv`, `shells_intro.csv`, `armors.csv`), `levels.json`, `pic/`, `sound/` (already in place by default). Editing the CSVs does not require repackaging — just restart the game.
+
+**Option 2: run from source**
+
+Requires Python 3.10+ (developed on 3.12) and one third-party dependency, pygame:
+
+```bash
+pip install -r requirements.txt
+python angry3bm60.py
+```
+
+Data files (the three CSVs under `data/`, `pic/`, `sound/`, `font/`) just need to be in the same directory as the script; `levels.json` is generated with a default level if missing. Fonts ship in `font/` (Microsoft YaHei Regular/Bold) and fall back to system fonts if missing. Missing BGM/SFX files are skipped automatically and do not affect gameplay.
+
+## Controls
+
+| Action | Key / Mouse |
+|---|---|
+| Start from main menu | Space / Enter / click button |
+| Main menu settings | Click the "Settings" button with the small gear → two dropdowns: "Interface Language/language" and "Crew Voice", saved to `settings.json` |
+| Level select | Scroll wheel to page, click a card to enter; ESC back to menu |
+| Switch shell | Scroll wheel / number keys 1-9 (index in this level's ammo bay) / click ammo icons at the bottom |
+| Aim | Hold and drag the shell on the slingshot (max pull = full muzzle velocity) |
+| Fire | Release mouse (too short a pull cancels) |
+| Missile guidance | After launch, move the mouse; the missile steers toward it (does not turn when the mouse is behind the tail) |
+| Top-attack missile detonation | **Click again** in flight = command detonation, firing a downward jet onto the top |
+| Shell details | Click the large icon at top right |
+| Restart level | R |
+| Next level after victory | N |
+| Back to level select | ESC or the "Back" button at bottom left |
+| Result screen | Bottom buttons: Exit / Retry / Next Level (victory only) |
+| BGM toggle | Music note button at bottom right |
+
+Victory condition: destroy every BVVD in the level. Out of ammo with survivors left = defeat. Victory/defeat is only declared after everything on the field has settled: shells landed/left the screen, pending-detonation ammo racks finished flashing, explosion fans and flashes, floating text, and all falling/sliding/pushing has come to rest.
+
+- **Target destroyed notice**: whenever a BVVD dies (by any means: explosion/crushed/smashed/mutual smashing/ammo rack crush), "Target destroyed" suddenly appears 1/5 of the screen height above center (white text with red outline, not bold, 37px), stays for 1.5 seconds, then fades out over 0.5 seconds.
+- **Crew voice**: whenever a BVVD dies, after 1 second a random voice line from `sound/crew/<language>/` plays (currently `de`, `en`, `ru`: target1~9); if more BVVD die while it is playing, no new round stacks — it only plays again after the current one finishes. The language is chosen in "Settings" on the main menu.
+- **UI multi-language**: in "Settings", "Interface Language/language" offers `zh-中文` / `en-English` / `ru-Русский`. UI text, shell intros and traits, and armor display names all switch with the current language (shell names stay unchanged); missing translations fall back to Chinese.
+- **Mission accomplished / failed**: "Mission accomplished" / "Mission failed" appears 1/3 of the screen height from the top (white text, not bold, no outline, 37px), after the "Target destroyed" notice has finished fading. On failure, a line at roughly half the font size below reads "We've lost, but next time victory will be ours." The result screen has three buttons at the bottom: **Exit** (exit-arrow icon, back to level select, same as ESC), **Retry**, and **Next Level** (victory only); R / N hotkeys still work.
+- **Bottom-left back button**: always present in every mode (equivalent to ESC): level select/settings → main menu, battle → level select, editor → close ammo panel / exit rename first, then back to main menu.
+
+## Level Editor Controls
+
+Enter "Level Editor" from the main menu. Tool switching: number keys **1 Armor / 2 BVVD / 3 Ammo Rack / 4 Nail / 5 Delete** (or click the toolbar buttons).
+
+- **Draw armor plates**: with the Armor tool, hold and drag — drag direction = plate angle, release to create (too short a drag creates nothing). Scroll wheel adjusts equivalent thickness: ±10 when ≥20mm, ±1 when <20mm.
+- **Thickness scale slider**: vertical slider at the far left of the editor (round knob) sets this level's mm→px coefficient (0.01–0.3, default 0.1): displayed/collision thickness = thickness mm × this coefficient; stored per level, applies immediately while dragging.
+- **Choose material**: click the material bar, or scroll the wheel while hovering over it to scroll horizontally.
+- **Attach ERA**: select the ERA material and **click**; it snaps automatically (parallel to armor plate surface / tangent to BVVD surface).
+- **Place BVVD**: click to place, scroll wheel adjusts radius (10-30).
+- **Place ammo rack**: with the Ammo Rack tool, hold and drag — **the start-to-end line is the diagonal** of the rectangle; release to create. Scroll wheel adjusts charge weight (1g-5kg): >1kg steps by 1kg, >200g by 100g, >20g by 10g, <20g by 1g (same strategy as armor thickness).
+- **Place nail**: with the Nail tool, **click** to place a nail (fixed point). Armor plates/ammo racks passing through that point (along with their whole fixed-connected group) are pinned and no longer fall, and can act as static supports for other plates/racks; has no effect on BVVD (no collision, no support, no blocking). Click a nail with the Delete tool to remove it.
+- **Delete**: click the BVVD, armor plate, or ammo rack to delete.
+- **Ammo bay**: click the "Ammo" button to open the panel — left column = all shell types, click = add 1; right column = this level's ammo bay, click = remove 1; both columns scroll with the wheel. Hover ≥2 seconds over a shell type in the left column to pop up its info card.
+- **Rename**: click the "Rename" button, supports Chinese IME, max 20 characters; Enter or clicking outside the input box = confirm, ESC = cancel.
+- **Save**: S saves at any time (ammo bay/rename/new level also auto-save).
+- **Clear level**: X.
+- **Level slots**: unlimited number of levels; click a slot to switch, scroll wheel on the slot row to scroll horizontally; 4 slots are fully shown at the top, and when there are previous/next levels a sliver of the adjacent slot peeks out at the left/right edge (clickable; clicking auto-scrolls it fully into view); the "+ New" button is fixed at the right end of the slot row.
+- **Exit**: ESC (closes ammo panel first, then exits the mode).
+
+## Custom BGM and SFX
+
+**How BGM rotates**: at startup the game scans `sound/`, and every file whose name starts with `bgm-` (case-insensitive) with a `.mp3` / `.wav` / `.ogg` extension is treated as BGM, played in **alphabetical order by filename**; when one ends the next starts, and after the last it loops from the beginning (not random). Volume is fixed at 0.5 (leaving room for SFX); the music note button at bottom right toggles it anytime.
+
+**Add/replace your own songs**:
+
+1. Put the audio file into `sound/`;
+2. Rename it to start with `bgm-`, e.g. `bgm-mysong.mp3` — **the `bgm-` prefix is mandatory**, without it the file is ignored (any of the three extensions works);
+3. To stop playing a song: remove the `bgm-` prefix or move it out of `sound/`; takes effect next launch.
+
+The filename is the play order: to play a song first, make the part after `bgm-` sort earlier alphabetically (e.g. `bgm-01a.mp3`, `bgm-02b.mp3`). Corrupt/unreadable files are skipped automatically and do not stall the queue.
+
+**SFX**: files in `sound/soundeffect/` map to events by **filename (without extension)**, same mp3/wav/ogg support: `launch` = fire, `boom` = explosion, `penetrate` = penetration, `nonpen` = non-penetration/ricochet, `bvvdboom` = BVVD death. Replace the file with the same name to change the sound.
+
+**Crew voice**: all mp3/wav/ogg files under `sound/crew/<language>/` are loaded at startup, and one random line plays per trigger. Currently `de` (target1~8), `en` (target1~8), `ru` (target1~9). To add a language later: just create a new folder under `sound/crew/` (e.g. `cn/`) and put audio in it; the "Crew Voice" dropdown in "Settings" scans all subfolders of `sound/crew/` and lists them alphabetically (defaults to the first, stored in `settings.json`).
+
+## Shell Types: What They Are and How They Hit
+
+Each shell's core data is three things: **kinetic penetration** (pen, mm hard-penetrated on impact), **explosive penetration** (jet_pen, power on detonation), and **explosion fan angle** (boom_ang, which direction the damage spreads).
+
+| Category | Representative shells | Effect |
+|---|---|---|
+| AP / APBC solid shot | M79, BR-240SP | Pure kinetic, relies entirely on penetration, no post-penetration effect |
+| APC / APCBC / APHEBC / APHE armor-piercing HE | PzGr 39, M62, BR-471 | Kinetic penetration + small charge: the fuze only triggers on plates **not thinner than fuze_mm** (thin plates are passed straight through); after penetration it detonates a full-circle (0-360°) small explosion behind the plate |
+| APCR / APDS / APFSDS hard-core / sabot / dart | PzGr 40, M392A2, 3BM60 | High-speed, high-penetration pure kinetic; APCR has negative normalization for blunt noses (ricochets more easily at high angles) |
+| HE | 3OF45, M107 | Huge charge, instant fuze, full-circle explosion; blast radius ∝ cube root of charge (capped at 8m). Cannot penetrate thick plates but kills through partitions and clears large areas of unarmored BVVD |
+| HESH | T152 | Detonates instantly on the armor surface, semi-circle (−90°~90°) explosion, very high explosive penetration, uses "explosive equivalent" |
+| HEAT / HEAT-FS | M456, M830 | Shaped-charge jet: narrow fan (−10°~10°) with high penetration; each plate penetrated **halves** penetration; little velocity loss after penetration |
+| ATGM | MILAN, TOW-2 | Mouse-guided after launch; impact detonation jet |
+| Tandem HEAT (jet_n=2) | 9M117M1, TOW-2A | Two jets detonate in sequence: the first opens a hole (e.g. triggers ERA), the second judges again against the "holed configuration" — specifically for defeating ERA |
+| ATGM-T top attack | TOW-2B | Click again in flight for command detonation, fixed downward fan (*75°-105°), strikes from above |
+
+**Fuze sensitivity (fuze_mm)**: detonates only if the plate hit is ≥ sensitivity thick; shells with sensitivity ≤1mm never ricochet, and large-caliber APHE (9-19mm) may pass straight through thin plates/wood without detonating.
+
+**Ricochet (rico)**: if the incidence angle exceeds "table value × coefficient", ricochet is guaranteed. The ricochet angle against BVVD is discounted separately (ricochets more easily).
+
+**How explosions are judged**: 36 rays are cast evenly across the fan angle from the detonation point, each deducting armor equivalent layer by layer (halved after each layer); a ray that reaches a BVVD kills it, everything within the blast circle dies, and intervening plates block it (hiding behind a plate = alive). Blast radius ∝ cube root of charge, with a floor of 1.5m even for the smallest charge.
+
+## Armor Properties
+
+| Armor | Properties |
+|---|---|
+| Rolled homogeneous | Baseline armor steel, thickness multiplier 0.9 (drawn thinnest for the same equivalent thickness) |
+| Cast | Thickness multiplier 1.0 |
+| Wood | Thickness multiplier 10 — actual thickness is 10× steel for the same equivalent; but **explosive equivalent is only 0.1×, basically no blast protection** |
+| ERA | Fixed 50mm block (does not change with the thickness wheel); **detonates and destroys itself when hit by any shell** = absorbs one hit for its host; attaches to armor plate surfaces or BVVD surfaces; weightless, participates in no physics (does not support plates, does not fall, does not hold anything up); judged at 5× explosive equivalent against explosions/jets |
+
+Other rules:
+
+- Armor plates can be **blown apart and disappear** by powerful explosions (jets eroding layer by layer to the end also break them); hover to see the "material equivalent mm" label; destroyed plates are no longer shown.
+- When a plate breaks it **collapses downward**; if it hits a BVVD (or another plate) fast enough it **crushes** it.
+- There is Coulomb friction between BVVDs and between plates and BVVDs (steep slopes slide, gentle slopes hold), so you can build ramps to let them roll down on their own.
+
+## Ammo Racks
+
+Army-green ammo crates independent of armor/BVVD (lid + corner reinforcements + handle + rivets). Charge weight is the only variable (1g-5kg) and determines the default size (200g → 36px baseline, 1kg → 80px, 5kg → 180px cap); the rectangle drawn by dragging in the editor takes the drag diagonal as its width/height.
+
+- **Sympathetic detonation check**: if the shell's **remaining kinetic penetration > the rack's current remaining resistance** (initial `RACK_KE_TH`=20mm, decreasing as it absorbs hits) or **remaining explosive penetration > `RACK_HE_TH`** (10mm) → the rack enters pending detonation: waits a random 0.30-0.50 seconds, flashes red twice, then detonates and disappears, releasing one full-circle explosion (0-360 hardcoded) by charge weight, radius = center-based radius (∝ cube root of charge, same formula as HE, capped at 8m) + 0.5 × rack diagonal (measured from the box edge), explosive penetration derived from the HE empirical relation `32 × charge_kg^(1/3)`.
+- **Absorbed**: kinetic penetration ≤ current resistance and explosive penetration ≤ 10mm → no detonation; the rack absorbs the shell and deducts this kinetic penetration; when remaining resistance > half the initial value the box turns pale yellow, ≤ half turns pale red. If explosive penetration is insufficient, no value is deducted and no color change.
+- **Gravity collision**: same vertical rigid-body solver as armor plates; landing faster than `CRUSH_SPD` (9.0, same as BVVD crush) also detonates it.
+- **Collision with armor**: racks can rest on armor plates and be supported (do not pass through); plates overlapping a rack at level start are treated as fixed-connected (same convention as overlapping armor plates) and fall together without pushing each other apart; a plate slamming down from above (relative speed > CRUSH_SPD) detonates the rack.
+- **Collision with BVVD**: the rack top can support a BVVD; the rack pressing onto the top 1/3 arc of a BVVD's head = crush (same as plate-on-head).
+- Detonation explosions kill BVVD and blow up plates, with the same partition protection (hiding behind a plate = alive); when the blast reaches other ammo racks they likewise chain-detonate via the penetration path.
+
+## Nails
+
+A nail = an anchor fixed at a point in the level (editor tool 4, click to place). Armor plates/ammo racks passing through that point are pinned: the whole piece (and its whole fixed-connected group) no longer falls, and can act as a static support for other plates/racks resting on it. Has no effect on BVVD — no collision, no support, no blocking; a nail on a BVVD still lets it fall normally. For plates/racks a nail is "whole-group fixation" rather than a single-point hinge (current physics only has vertical translation, no rotational degree of freedom).
+
+## Tweaking Game Variables for a Different Feel
+
+All feel coefficients are grouped at the top of `angry3bm60.py` in the "游戏手感系数" section (around lines 36-64); changes take effect on restart:
+
+| Variable | Default | Role / tuning direction |
+|---|---|---|
+| `G_MULT` | 1400 | Gravity multiplier: larger = more curved trajectory, heavier drop |
+| `SLOWMO` | 30 | Slow-motion factor: smaller = slower (50 = slower motion, 10 = near real-time) |
+| `MAX_DRAG` / `POWER_BASE` | 80 / 1.0 | Draw distance and power: determines full-draw muzzle velocity feel |
+| `RICO_K` / `RICO_K_PIG` | 0.9 / 0.7 | Forced ricochet angle coefficient: smaller = ricochets more easily (1.0 = exactly per table) |
+| `FRICTION_MU` | 0.17 | BVVD friction: 0.17 ≈ self-locking on slopes below 9.6°; set 0.27 to hold on a 15° slope |
+| `CRUSH_SPD` | 9.0 | Crush speed threshold: smaller = collapsing plates crush more easily; ammo racks landing above this speed also detonate |
+| `BLAST_FILL_K` / `BLAST_MAX_M` / `BLAST_MIN_M` | 4 / 8 / 1.5 | Blast radius: cube-root-of-charge coefficient / cap / floor |
+| `ARMOR_HP_K` | 1.6 | Plate structural strength: only jets can erode it, larger = more resistant to blast breakage |
+| `CHEM_PIERCE_SLOW` | 0.8 | Speed retention ratio per layer after chemical penetration |
+| `PENE_KEEP_FRAC` / `PENE_LOSS_K` | 0.20 / 1.3 | Kinetic penetration velocity decay: more penetration surplus = less speed loss |
+| `JET_T` / `JET_GROW` | 40 / 12 | Total frames for jet fan fade-out / frames for extension: larger = slower slow-motion |
+| `JET_SEQ_GAP` | 10 | Starting-frame gap between tandem jets: smaller = more continuous, ≥JET_T means the second jet appears only after the first finishes drawing |
+| `JET_RAYS` | 36 | Fan sampling ray count: affects judgment precision |
+| `RACK_KE_TH` / `RACK_HE_TH` | 20 / 10 | Ammo rack initial kinetic resistance / explosive jet detonation threshold (mm): kinetic penetration > current resistance or explosive penetration > threshold = detonation; insufficient kinetic is absorbed and deducts resistance (>half yellow / ≤half red) |
+| `BOOM_T` | 22 | Explosion flash animation frames |
+| `GUIDE_TURN` / `GUIDE_ACC` / `GUIDE_MAXSP` / `GUIDE_LIFE` | 3.5 / 0.05 / 5.0 / 390 | Missile turn rate / acceleration / max speed / self-destruct time |
+| `MM2PX` | 0.1 | Armor size scale default: pixels per 1mm (each level can override it with the editor's left slider, stored as `mm2px` in `levels.json`) |
+| `PROX_R_M` | 2.5 | Proximity fuze radius (reserved feature, not enabled in the current shell table) |
+
+**Editing data tables**: all data lives in the `data/` folder — shell types in `shells.csv`, shell intros and short traits in `shells_intro.csv` (mapped by shell name, columns `name,en,zh,ru,trait_en,trait_zh,trait_ru`, each intro cell uses `|` for line breaks), armor in `armors.csv` (the last three columns `zh,ru,en` are display names); field descriptions are in the comment lines of each table header. Key points:
+
+- `pen` only handles kinetic penetration; **all explosive power goes in `jet_pen`** (HE/HESH put blast power, HEAT puts static penetration, pure kinetic puts NULL).
+- `boom_ang` format: `0-360` full circle (HE/internal burst), `-90-90` semi-circle (HESH), `-10-10` narrow fan (jet), `*` prefix = fixed horizontal coordinate system that does not rotate with the armor normal (top attack `*75-105`).
+- `jet_n` = number of explosions: 0 = none, 1 = one, 2 = tandem, 3 = triple.
+- To add a shell type, just add a row in `shells.csv`, a row in `shells_intro.csv` for intro/trait, and a same-named icon in `pic/`; shell icons are drawn "muzzle up" and rotate automatically on launch.
+
+> ⚠️ **Do not edit these CSVs with Excel**: Excel treats cells like `-90-90` as formulas and computes them to `-180`. Use Notepad/VS Code, or set cells to text format first. After editing, check that the explosion fan angles still parse back to the original values.
+
+## File Structure
+
+```
+angry3bm60.py          Main program (all logic + tunable constants)
+data/shells.csv        Shell table (54 shells, header includes field descriptions)
+data/shells_intro.csv  Shell intro & trait multi-language table (mapped by shell name)
+data/armors.csv        Armor table (4 types, with zh/ru/en display names)
+levels.json            Level save (read/written by the editor)
+settings.json          Settings save (UI language / crew voice language, created when settings change)
+pic/                   Icon assets
+sound/                 BGM and SFX (sound/crew/<language>/ crew voice: de/en/ru)
+font/                  Fonts
+```
+
+</details>
