@@ -303,10 +303,432 @@ ARMORS = load_armors()        # 装甲类型表(data/armors.csv)
 ARMOR_ORDER = list(ARMORS)    # 编辑器按此顺序切换类型
 
 
+# ================= 创意工坊: 炮弹/装甲 导入导出 =================
+# 导出文件扩展名(不用 .csv), 内容仍是 CSV 格式(UTF-8 带 BOM, CRLF, 逗号分隔)。
+# 炮弹 .3bms / 装甲 .3bma / 关卡 .3bml(关卡导入导出暂未开放, 扩展名先定好)。
+# 炮弹导出 = shells.csv 的 13 列 + shells_intro.csv 的 6 列(三种语言简介/短特性)合并成一张表;
+# 装甲导出 = armors.csv 的 12 列(含 zh/ru/en 显示名与 trait/intro)。
+SHELL_EXPORT_EXT = "3bms"
+ARMOR_EXPORT_EXT = "3bma"
+LEVEL_EXPORT_EXT = "3bml"
+EXPORT_EXT = SHELL_EXPORT_EXT      # 默认扩展名(兼容旧引用)
+
+
+def export_ext(kind):
+    """kind = "shells" | "armors" | "levels" → 对应导出扩展名。"""
+    return {"shells": SHELL_EXPORT_EXT, "armors": ARMOR_EXPORT_EXT,
+            "levels": LEVEL_EXPORT_EXT}.get(kind, SHELL_EXPORT_EXT)
+
+SHELL_EXPORT_COLS = ["name", "type", "img", "v0", "pen", "fill", "mass", "jet_pen",
+                     "rico", "normalize", "fuze_mm", "jet_n", "boom_ang"]
+SHELL_INTRO_COLS = ["en", "zh", "ru", "trait_en", "trait_zh", "trait_ru"]
+SHELL_EXPORT_HEADER = SHELL_EXPORT_COLS + ["intro_en", "intro_zh", "intro_ru",
+                                           "trait_en", "trait_zh", "trait_ru"]
+ARMOR_EXPORT_COLS = ["name", "mul", "color", "hits", "snap", "ke_pen", "he_pen",
+                     "trait", "intro", "zh", "ru", "en"]
+_SHELL_BOOM_RE = re.compile(r"^(\*?)(-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)$")
+
+
+def _read_raw_table(path):
+    """读CSV数据文件 → (小写表头列表, 原始数据行); 跳过 # 注释行/空行。文件不存在/空表→(None, [])。"""
+    import csv
+    if not os.path.exists(path):
+        return None, []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = [r for r in csv.reader(f) if r and not r[0].startswith("#")]
+    if not rows:
+        return None, []
+    return [c.strip().lower() for c in rows[0]], rows[1:]
+
+
+def _comment_block(path):
+    """取CSV文件开头的注释行(保留原样, 写回数据文件时原样保留)。"""
+    lines = []
+    if not os.path.exists(path):
+        return lines
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("#") or s.startswith('"#'):
+                lines.append(line.rstrip("\r\n"))
+            else:
+                break
+    return lines
+
+
+def _csv_text(rows, quote_all=False):
+    """行列表 → CSV文本(CRLF换行; quote_all=True时所有字段加引号)。"""
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n",
+                   quoting=csv.QUOTE_ALL if quote_all else csv.QUOTE_MINIMAL)
+    for r in rows:
+        w.writerow(r)
+    return buf.getvalue()
+
+
+def _write_data_file(path, comment_lines, header, rows, quote_all=False):
+    """写回数据文件: 保留原注释头 + 表头 + 数据行(UTF-8 带 BOM, CRLF)。"""
+    text = "".join(ln + "\r\n" for ln in comment_lines) + _csv_text([header] + rows, quote_all)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(text)
+
+
+def _is_null(s):
+    return str(s).strip().upper() in ("", "NULL")
+
+
+def _num_ok(s):
+    if _is_null(s):
+        return True
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def list_export_names(kind):
+    """导出选择界面用: 按数据文件顺序列出可导出条目名(去重)。kind = "shells" | "armors"。"""
+    path = SHELLS_PATH if kind == "shells" else ARMORS_PATH
+    header, rows = _read_raw_table(path)
+    out = []
+    seen = set()
+    for r in rows:
+        if r and r[0] and r[0] not in seen:
+            seen.add(r[0])
+            out.append(r[0])
+    return out
+
+
+def build_shells_export_text(names=None):
+    """生成炮弹导出文件内容(CSV格式文本) → (text, 条目数)。数据取自 data/ 下的当前数据文件。
+    names=None=导出全部; 否则只导出名单内的条目(保持数据文件顺序)。"""
+    header, srows = _read_raw_table(SHELLS_PATH)
+    if header is None:
+        raise ValueError("shells.csv not found")
+    want = None if names is None else set(names)
+    iheader, irows = _read_raw_table(SHELLS_INTRO_PATH)
+    icols = iheader or (["name"] + SHELL_INTRO_COLS)
+    imap = {}
+    for r in irows:
+        if not r:
+            continue
+        d = {c: (r[i] if i < len(r) else "") for i, c in enumerate(icols)}
+        if d.get("name"):
+            imap[d["name"]] = d
+    out = []
+    for r in srows:
+        if not r:
+            continue
+        r13 = (list(r) + [""] * 13)[:13]
+        if want is not None and r13[0] not in want:
+            continue
+        d = imap.get(r13[0], {})
+        out.append(r13 + [d.get(c, "") for c in SHELL_INTRO_COLS])
+    comments = [
+        "# 愤怒的3bm60 炮弹导出文件 (CSV 格式, 扩展名 ." + SHELL_EXPORT_EXT + ")",
+        "# Angry 3bm60 shell export (CSV format, extension ." + SHELL_EXPORT_EXT + ")",
+        "# Columns: " + ",".join(SHELL_EXPORT_HEADER),
+    ]
+    text = "".join(c + "\r\n" for c in comments) + _csv_text([SHELL_EXPORT_HEADER] + out)
+    return text, len(out)
+
+
+def build_armors_export_text(names=None):
+    """生成装甲导出文件内容(CSV格式文本) → (text, 条目数)。
+    names=None=导出全部; 否则只导出名单内的条目(保持数据文件顺序)。"""
+    header, rows = _read_raw_table(ARMORS_PATH)
+    if header is None:
+        raise ValueError("armors.csv not found")
+    cols = header
+    want = None if names is None else set(names)
+    out = []
+    for r in rows:
+        if not r:
+            continue
+        if want is not None and (r[0] if r else "") not in want:
+            continue
+        out.append((list(r) + [""] * len(cols))[:len(cols)])
+    comments = [
+        "# 愤怒的3bm60 装甲导出文件 (CSV 格式, 扩展名 ." + ARMOR_EXPORT_EXT + ")",
+        "# Angry 3bm60 armour export (CSV format, extension ." + ARMOR_EXPORT_EXT + ")",
+        "# Columns: " + ",".join(cols),
+    ]
+    text = "".join(c + "\r\n" for c in comments) + _csv_text([cols] + out)
+    return text, len(out)
+
+
+def parse_shells_import(path):
+    """解析炮弹导入文件 → (items, 无效行数)。item = {name, row(13列原始数据), intro(7列简介表行)}。
+    表头缺核心列/文件空 → 抛 ValueError。"""
+    header, rows = _read_raw_table(path)
+    if header is None:
+        raise ValueError("empty file")
+    miss = [c for c in SHELL_EXPORT_COLS if c not in header]
+    if miss:
+        raise ValueError("missing columns: " + ",".join(miss))
+    ix = {c: header.index(c) for c in header if c}
+
+    def cell(r, col):
+        i = ix.get(col)
+        return r[i].strip() if i is not None and i < len(r) else ""
+
+    def intro_cell(r, col):
+        v = cell(r, col)
+        if v == "" and col in ("en", "zh", "ru"):
+            v = cell(r, "intro_" + col)    # 导出格式列名: intro_en/intro_zh/intro_ru
+        if v == "" and col.startswith("intro_"):
+            lang = col[len("intro_"):]
+            if lang in ix:           # 兼容 shells_intro.csv 式列名(en/zh/ru)
+                v = r[ix[lang]].strip() if ix[lang] < len(r) else ""
+        return v
+
+    items, invalid = [], 0
+    for r in rows:
+        if not r or not any(c.strip() for c in r):
+            continue
+        core = [cell(r, c) for c in SHELL_EXPORT_COLS]
+        name, typ, img, v0, pen, fill, mass, jet_pen, rico, norm, fuze, jet_n, boom = core
+        ok = bool(name and typ and img)
+        if ok:
+            try:
+                ok = float(v0) > 0
+            except ValueError:
+                ok = False
+        if ok:
+            ok = (not _is_null(norm)) and all(
+                _num_ok(x) for x in (pen, fill, mass, jet_pen, rico, norm, fuze))
+        if ok and not _is_null(jet_n):
+            try:
+                int(jet_n)
+            except ValueError:
+                ok = False
+        if ok and not _is_null(boom) and not _SHELL_BOOM_RE.match(boom):
+            ok = False
+        if not ok:
+            invalid += 1
+            continue
+        core = [name, typ, img] + [
+            ("NULL" if _is_null(x) else x)
+            for x in (v0, pen, fill, mass, jet_pen, rico, norm, fuze, jet_n, boom)]
+        intro = [intro_cell(r, c) for c in SHELL_INTRO_COLS]
+        items.append({"name": name, "row": core, "intro": [name] + intro,
+                      "intro_cols": SHELL_INTRO_COLS})
+    return items, invalid
+
+
+def parse_armors_import(path):
+    """解析装甲导入文件 → (items, 无效行数)。item = {name, row(12列)}。"""
+    header, rows = _read_raw_table(path)
+    if header is None:
+        raise ValueError("empty file")
+    req = ARMOR_EXPORT_COLS[:9]            # name..intro 必填; zh/ru/en 可选
+    miss = [c for c in req if c not in header]
+    if miss:
+        raise ValueError("missing columns: " + ",".join(miss))
+    ix = {c: header.index(c) for c in header if c}
+
+    def cell(r, col):
+        i = ix.get(col)
+        return r[i].strip() if i is not None and i < len(r) else ""
+
+    items, invalid = [], 0
+    for r in rows:
+        if not r or not any(c.strip() for c in r):
+            continue
+        vals = {c: cell(r, c) for c in ARMOR_EXPORT_COLS}
+        name = vals["name"]
+        ok = bool(name)
+        if ok:
+            try:
+                ok = float(vals["mul"].lstrip("*")) > 0
+            except ValueError:
+                ok = False
+        if ok:
+            try:
+                cc = [int(x) for x in vals["color"].split(",")]
+                ok = len(cc) == 3 and all(0 <= v <= 255 for v in cc)
+            except ValueError:
+                ok = False
+        if ok:
+            try:
+                int(vals["hits"])
+            except ValueError:
+                ok = False
+        if ok:
+            try:
+                ok = int(vals["snap"]) in (0, 1)
+            except ValueError:
+                ok = False
+        if ok:
+            ok = all(_num_ok(vals[c]) for c in ("ke_pen", "he_pen"))
+        if not ok:
+            invalid += 1
+            continue
+        for c in ("ke_pen", "he_pen"):
+            if _is_null(vals[c]):
+                vals[c] = "NULL"
+        items.append({"name": name, "row": [vals[c] for c in ARMOR_EXPORT_COLS]})
+    return items, invalid
+
+
+def ws_import_session(kind, items, invalid=0):
+    """导入会话: 读入当前数据文件原始行, 逐条应用(新增/覆盖/跳过), 最后 commit 写回。
+    每行按当前文件的表头对齐(导入文件列序/列数不同也能按列名写回正确位置)。"""
+    st = {"kind": kind, "items": items, "invalid": invalid, "i": 0,
+          "added": 0, "overwritten": 0, "skipped": 0, "pending": False}
+    if kind == "shells":
+        h, srows = _read_raw_table(SHELLS_PATH)
+        ih, irows = _read_raw_table(SHELLS_INTRO_PATH)
+        sh = h or SHELL_EXPORT_COLS
+        sih = ih or (["name"] + SHELL_INTRO_COLS)
+        st["rows"] = [_ws_fit_row(r, sh) for r in srows if r]
+        st["index"] = {r[0]: k for k, r in enumerate(st["rows"]) if r}
+        st["intro_rows"] = [_ws_fit_row(r, sih) for r in irows if r]
+        st["intro_index"] = {r[0]: k for k, r in enumerate(st["intro_rows"]) if r}
+        st["sh"], st["sih"] = sh, sih
+    else:
+        h, arows = _read_raw_table(ARMORS_PATH)
+        ah = h or ARMOR_EXPORT_COLS
+        st["rows"] = [_ws_fit_row(r, ah) for r in arows if r]
+        st["index"] = {r[0]: k for k, r in enumerate(st["rows"]) if r}
+        st["ah"] = ah
+    return st
+
+
+def _ws_fit_row(r, header):
+    """把一行原始数据按文件表头补齐/截断到表头列数。"""
+    r = list(r)
+    return (r + [""] * len(header))[:len(header)]
+
+
+def _ws_remap(row, src_cols, dst_header):
+    """按列名把 src_cols 顺序的行 映射到 目标文件表头顺序的行。"""
+    by = {c: (row[i] if i < len(row) else "") for i, c in enumerate(src_cols)}
+    return [by.get(c, "") for c in dst_header]
+
+
+def _ws_apply(st, it, overwrite):
+    nm = it["name"]
+    if st["kind"] == "shells":
+        new_row = _ws_remap(it["row"], SHELL_EXPORT_COLS, st["sh"])
+        new_intro = _ws_remap(it["intro"], ["name"] + it.get("intro_cols", SHELL_INTRO_COLS),
+                              st["sih"])
+    else:
+        new_row = _ws_remap(it["row"], ARMOR_EXPORT_COLS, st["ah"])
+    if nm in st["index"]:
+        st["rows"][st["index"][nm]] = new_row
+        if st["kind"] == "shells":
+            if nm in st["intro_index"]:
+                st["intro_rows"][st["intro_index"][nm]] = new_intro
+            else:
+                st["intro_index"][nm] = len(st["intro_rows"])
+                st["intro_rows"].append(new_intro)
+        st["overwritten"] += 1
+    else:
+        st["index"][nm] = len(st["rows"])
+        st["rows"].append(new_row)
+        if st["kind"] == "shells":
+            st["intro_index"][nm] = len(st["intro_rows"])
+            st["intro_rows"].append(new_intro)
+        st["added"] += 1
+
+
+def ws_import_next(st):
+    """推进到下一条: 不重名直接应用并继续; 遇到重名返回该条(需用户决定覆盖/跳过); 全部完成返回 None。"""
+    while st["i"] < len(st["items"]):
+        it = st["items"][st["i"]]
+        if it["name"] in st["index"]:
+            st["pending"] = True
+            return it
+        _ws_apply(st, it, False)
+        st["i"] += 1
+    st["pending"] = False
+    return None
+
+
+def ws_import_decide(st, overwrite):
+    """处理当前重名条目: True=覆盖, False=停止导入这一个(跳过, 继续后面的)。"""
+    it = st["items"][st["i"]]
+    if overwrite:
+        _ws_apply(st, it, True)
+    else:
+        st["skipped"] += 1
+    st["i"] += 1
+    st["pending"] = False
+
+
+def ws_import_commit(st):
+    """把会话结果写回 data/ 数据文件(保留原注释头), 返回 (新增, 覆盖, 跳过)。"""
+    if st["kind"] == "shells":
+        header, _ = _read_raw_table(SHELLS_PATH)
+        header = header or SHELL_EXPORT_COLS
+        _write_data_file(SHELLS_PATH, _comment_block(SHELLS_PATH), header, st["rows"])
+        iheader, _ = _read_raw_table(SHELLS_INTRO_PATH)
+        iheader = iheader or (["name"] + SHELL_INTRO_COLS)
+        _write_data_file(SHELLS_INTRO_PATH, _comment_block(SHELLS_INTRO_PATH), iheader,
+                         st["intro_rows"], quote_all=True)
+    else:
+        header, _ = _read_raw_table(ARMORS_PATH)
+        header = header or ARMOR_EXPORT_COLS
+        _write_data_file(ARMORS_PATH, _comment_block(ARMORS_PATH), header, st["rows"])
+    return st["added"], st["overwritten"], st["skipped"]
+
+
+FILE_DIALOG = None   # 文件选择对话框钩子(测试可替换为 callable(save, title, init_name, ext)->path|None)
+
+
+def _pick_file_path(save, title, init_name, ext=EXPORT_EXT):
+    """弹系统文件对话框(保存/打开 .3bms/.3bma); 取消返回 None。无 tkinter 时返回 None。"""
+    if FILE_DIALOG is not None:
+        return FILE_DIALOG(save, title, init_name, ext)
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        try:
+            ftypes = [(ext.upper() + " (*." + ext + ")", "*." + ext), ("All files", "*.*")]
+            if save:
+                p = filedialog.asksaveasfilename(
+                    parent=root, title=title, initialdir=BASE, initialfile=init_name,
+                    defaultextension="." + ext, filetypes=ftypes)
+            else:
+                p = filedialog.askopenfilename(parent=root, title=title,
+                                               initialdir=BASE, filetypes=ftypes)
+        finally:
+            root.destroy()
+        return p or None
+    except Exception:
+        return None
+
+
 def load_pic(name, size):
     """加载 pic/ 下图片, 平滑缩放。RGBA透明底。"""
     img = pygame.image.load(os.path.join(PIC, name)).convert_alpha()
     return pygame.transform.smoothscale(img, (size, size))
+
+
+def safe_load_pic(name, size):
+    """load_pic 的容错版: 图片缺失(如导入的炮弹用了不存在的图名)回退默认图, 不崩溃。"""
+    try:
+        return load_pic(name, size)
+    except Exception:
+        pass
+    for fb in ("Ap tank.png", "Armor vsmall.png"):
+        try:
+            return load_pic(fb, size)
+        except Exception:
+            pass
+    return pygame.Surface((size, size), pygame.SRCALPHA)
 
 
 def pick_layer(rules, value):
@@ -340,7 +762,7 @@ def compose_icon(d, size, top=False):
     if lay:
         s.blit(load_pic(lay, size), (0, 0))
     # 第1层(顶): 炮弹本体(或"="说明图)
-    s.blit(load_pic(DETAIL_OVERRIDE.get(d["typ"], d["img"]) if top else d["img"], size), (0, 0))
+    s.blit(safe_load_pic(DETAIL_OVERRIDE.get(d["typ"], d["img"]) if top else d["img"], size), (0, 0))
     return s
 
 
@@ -1179,8 +1601,36 @@ UI_TEXT = {
         "window.title": "angry3bm60",
         "menu.title": "愤怒的3bm60",
         "menu.start": "开始作战",
+        "menu.workshop": "创意工坊",
         "menu.editor": "关卡设计",
         "menu.settings": "设置",
+        "workshop.title": "创意工坊",
+        "workshop.import_shells": "导入炮弹",
+        "workshop.export_shells": "导出炮弹",
+        "workshop.import_armors": "导入装甲",
+        "workshop.export_armors": "导出装甲",
+        "workshop.import_levels": "导入关卡",
+        "workshop.export_levels": "导出关卡",
+        "workshop.levels_soon": "关卡导入导出暂未开放",
+        "workshop.back_hint": "ESC返回主菜单",
+        "workshop.dlg_title": "发现重复条目",
+        "workshop.dlg_msg": "「{name}」已存在，是否覆盖？",
+        "workshop.dlg_overwrite": "覆盖",
+        "workshop.dlg_skip": "停止导入这一个",
+        "workshop.msg_imported": "导入完成：新增 {a} · 覆盖 {o} · 跳过 {s} · 无效 {i}",
+        "workshop.msg_exported": "已导出 {n} 条 → {name}",
+        "workshop.err_format": "文件为空或没有可导入的有效条目",
+        "workshop.err_failed": "操作失败：{err}",
+        "workshop.sel_title_shells": "选择要导出的炮弹",
+        "workshop.sel_title_armors": "选择要导出的装甲",
+        "workshop.sel_all": "全选",
+        "workshop.sel_none": "全不选",
+        "workshop.sel_invert": "反选",
+        "workshop.sel_confirm": "确认导出",
+        "workshop.sel_back": "返回",
+        "workshop.sel_count": "已选 {n} / {t}",
+        "workshop.sel_hint": "点击条目勾选/取消 · 滚轮滚动 · ESC返回",
+        "workshop.sel_none_err": "请至少选择一条要导出的条目",
         "settings.title": "设置",
         "settings.language": "界面语言",
         "settings.crew_voice": "成员组语音",
@@ -1249,8 +1699,36 @@ UI_TEXT = {
         "window.title": "angry3bm60",
         "menu.title": "Angry 3bm60",
         "menu.start": "Start Battle",
+        "menu.workshop": "Workshop",
         "menu.editor": "Level Editor",
         "menu.settings": "Settings",
+        "workshop.title": "Workshop",
+        "workshop.import_shells": "Import Shells",
+        "workshop.export_shells": "Export Shells",
+        "workshop.import_armors": "Import Armor",
+        "workshop.export_armors": "Export Armor",
+        "workshop.import_levels": "Import Levels",
+        "workshop.export_levels": "Export Levels",
+        "workshop.levels_soon": "Level import/export is not available yet",
+        "workshop.back_hint": "ESC: back to main menu",
+        "workshop.dlg_title": "Duplicate Entry",
+        "workshop.dlg_msg": "\"{name}\" already exists. Overwrite it?",
+        "workshop.dlg_overwrite": "Overwrite",
+        "workshop.dlg_skip": "Skip This One",
+        "workshop.msg_imported": "Import done: added {a} · overwritten {o} · skipped {s} · invalid {i}",
+        "workshop.msg_exported": "Exported {n} entries → {name}",
+        "workshop.err_format": "Empty file or no valid entries to import",
+        "workshop.err_failed": "Failed: {err}",
+        "workshop.sel_title_shells": "Select Shells to Export",
+        "workshop.sel_title_armors": "Select Armor to Export",
+        "workshop.sel_all": "Select All",
+        "workshop.sel_none": "Select None",
+        "workshop.sel_invert": "Invert",
+        "workshop.sel_confirm": "Export Selected",
+        "workshop.sel_back": "Back",
+        "workshop.sel_count": "Selected {n} / {t}",
+        "workshop.sel_hint": "Click an entry to toggle · Wheel to scroll · ESC: back",
+        "workshop.sel_none_err": "Select at least one entry to export",
         "settings.title": "Settings",
         "settings.language": "Interface Language",
         "settings.crew_voice": "Crew Voice",
@@ -1319,8 +1797,36 @@ UI_TEXT = {
         "window.title": "angry3bm60",
         "menu.title": "Злой 3bm60",
         "menu.start": "Начать битву!",
+        "menu.workshop": "Мастерская",
         "menu.editor": "Мастерская уровней",
         "menu.settings": "Настройки",
+        "workshop.title": "Мастерская",
+        "workshop.import_shells": "Импорт снарядов",
+        "workshop.export_shells": "Экспорт снарядов",
+        "workshop.import_armors": "Импорт брони",
+        "workshop.export_armors": "Экспорт брони",
+        "workshop.import_levels": "Импорт уровней",
+        "workshop.export_levels": "Экспорт уровней",
+        "workshop.levels_soon": "Импорт/экспорт уровней пока недоступен",
+        "workshop.back_hint": "ESC — назад в главное меню",
+        "workshop.dlg_title": "Найден дубликат",
+        "workshop.dlg_msg": "«{name}» уже существует. Перезаписать?",
+        "workshop.dlg_overwrite": "Перезаписать",
+        "workshop.dlg_skip": "Пропустить эту запись",
+        "workshop.msg_imported": "Импорт завершён: добавлено {a} · перезаписано {o} · пропущено {s} · неверных {i}",
+        "workshop.msg_exported": "Экспортировано {n} → {name}",
+        "workshop.err_format": "Пустой файл или нет корректных записей для импорта",
+        "workshop.err_failed": "Ошибка: {err}",
+        "workshop.sel_title_shells": "Выберите снаряды для экспорта",
+        "workshop.sel_title_armors": "Выберите броню для экспорта",
+        "workshop.sel_all": "Выбрать все",
+        "workshop.sel_none": "Снять все",
+        "workshop.sel_invert": "Инвертировать",
+        "workshop.sel_confirm": "Экспортировать",
+        "workshop.sel_back": "Назад",
+        "workshop.sel_count": "Выбрано {n} / {t}",
+        "workshop.sel_hint": "Клик — выбрать/снять · Колесо — прокрутка · ESC — назад",
+        "workshop.sel_none_err": "Выберите хотя бы одну запись для экспорта",
         "settings.title": "Настройки",
         "settings.language": "Язык интерфейса",
         "settings.crew_voice": "Голос экипажа",
@@ -3676,9 +4182,10 @@ def view_rect():
 
 
 def main():
-    global BVVD_IMG
+    global BVVD_IMG, SHELLS, SHELL_DICT, ARMORS, ARMOR_ORDER
     os.environ["SDL_IME_SHOW_UI"] = "1"   # 输入法候选框跟随光标显示(改名打拼音用)
     pygame.init()
+    _UI_FONTS.clear()   # pygame.quit() 会释放字体; 重新 init 后清缓存, 避免复用已释放的 Font
     # 固定1920x1080窗口; 真1:1像素, 世界坐标随分辨率扩展
     window = apply_disp()
     pygame.display.set_caption(tr("window.title"))
@@ -3704,21 +4211,34 @@ def main():
     AUD = init_audio()               # BGM循环+音效(缺文件静默)
 
     # 弹丸贴图(pic弹图朝上, 缩到34px; 带"="的说明图只用于UI, 飞行弹丸用等号前的本体图)
-    SPRITES = {d["img"]: load_pic(d["img"].split("=")[0] + (".png" if "=" in d["img"] else ""), 34)
-               for d in SHELLS}
-    MINI = {d["name"]: compose_icon(d, 30, top=True) for d in SHELLS}
-    BIG_ICON = {d["name"]: compose_icon(d, 120, top=True) for d in SHELLS}
+    # 图片缺失(如创意工坊导入的炮弹用了不存在的图名)回退默认图, 不崩溃
+    SPRITES = {}
+    MINI = {}
+    BIG_ICON = {}
     DETAIL_TOP = {}
-    for d in SHELLS:
-        ov = DETAIL_OVERRIDE.get(d["typ"])
-        DETAIL_TOP[d["name"]] = load_pic(ov, 120) if ov else load_pic(d["img"], 120)
+
+    def rebuild_shell_assets():
+        """按当前 SHELLS 重建弹丸/图标贴图(创意工坊导入炮弹后调用)。"""
+        SPRITES.clear()
+        MINI.clear()
+        BIG_ICON.clear()
+        DETAIL_TOP.clear()
+        for d in SHELLS:
+            SPRITES[d["img"]] = safe_load_pic(
+                d["img"].split("=")[0] + (".png" if "=" in d["img"] else ""), 34)
+            MINI[d["name"]] = compose_icon(d, 30, top=True)
+            BIG_ICON[d["name"]] = compose_icon(d, 120, top=True)
+            ov = DETAIL_OVERRIDE.get(d["typ"])
+            DETAIL_TOP[d["name"]] = safe_load_pic(ov if ov else d["img"], 120)
+
+    rebuild_shell_assets()
 
     levels = load_levels()
     settings = load_settings()     # 主界面"设置": 界面语言/成员组语音语种(settings.json)
     set_ui_lang(settings["lang"])  # 界面文字按 UI_TEXT 的当前语言列显示
     pygame.display.set_caption(tr("window.title"))
     cur_level = 0
-    mode = "menu"            # menu | select | play | edit | settings
+    mode = "menu"            # menu | select | play | edit | settings | workshop
     sel = 0
     ed = {"tool": "plate", "T": 100, "r": 18, "drag": None, "saved": 0, "arn": 0,
           "rename": None,          # rename=None非输入态, 字符串=改名输入缓冲
@@ -3821,6 +4341,146 @@ def main():
         return hit_plate_g(g, sh, pl, seg_p0, seg_p1, explode, None,
                            add_float)
 
+    # ---------- 创意工坊: 炮弹/装甲 导入导出 ----------
+    def reload_game_data():
+        """导入后重读 data/ 下的炮弹/装甲表, 重建贴图并收拢编辑器当前装甲选择。"""
+        global SHELLS, SHELL_DICT, ARMORS, ARMOR_ORDER
+        SHELLS = load_shells()
+        SHELL_DICT = {d["name"]: d for d in SHELLS}
+        ARMORS = load_armors()
+        ARMOR_ORDER = list(ARMORS)
+        rebuild_shell_assets()
+        if ARMOR_ORDER:
+            ed["arn"] = max(0, min(ed.get("arn", 0), len(ARMOR_ORDER) - 1))
+        else:
+            ed["arn"] = 0
+
+    def ws_set_msg(text):
+        g["_ws_msg"] = text
+
+    def ws_finish_import(kind, path):
+        """解析导入文件 → 逐条应用; 遇重名挂起弹窗等用户选择; 全部处理完写回数据文件。"""
+        try:
+            if kind == "shells":
+                items, invalid = parse_shells_import(path)
+            else:
+                items, invalid = parse_armors_import(path)
+        except Exception as ex:
+            ws_set_msg(tr("workshop.err_failed").format(err=str(ex)))
+            return
+        if not items:
+            if invalid:
+                ws_set_msg(tr("workshop.msg_imported").format(
+                    a=0, o=0, s=0, i=invalid))
+            else:
+                ws_set_msg(tr("workshop.err_format"))
+            return
+        st = ws_import_session(kind, items, invalid)
+        g["_ws_st"] = st
+        ws_continue_import()
+
+    def ws_continue_import():
+        """推进导入会话: 不重名的直接应用; 遇到重名弹窗询问覆盖/停止导入这一个。"""
+        st = g.get("_ws_st")
+        if st is None:
+            return
+        try:
+            dup = ws_import_next(st)
+        except Exception as ex:
+            g["_ws_st"] = None
+            ws_set_msg(tr("workshop.err_failed").format(err=str(ex)))
+            return
+        if dup is not None:
+            g["_ws_dlg"] = dup["name"]
+            return
+        g["_ws_st"] = None
+        g["_ws_dlg"] = None
+        try:
+            a, o, s = ws_import_commit(st)
+        except Exception as ex:
+            ws_set_msg(tr("workshop.err_failed").format(err=str(ex)))
+            return
+        reload_game_data()
+        ws_set_msg(tr("workshop.msg_imported").format(a=a, o=o, s=s,
+                                                     i=st["invalid"]))
+
+    def ws_decide(overwrite):
+        """重复条目弹窗: True=覆盖 / False=停止导入这一个, 然后继续处理后面的条目。"""
+        st = g.get("_ws_st")
+        if st is None:
+            g["_ws_dlg"] = None
+            return
+        try:
+            ws_import_decide(st, overwrite)
+        except Exception as ex:
+            g["_ws_st"] = None
+            g["_ws_dlg"] = None
+            ws_set_msg(tr("workshop.err_failed").format(err=str(ex)))
+            return
+        g["_ws_dlg"] = None
+        ws_continue_import()
+
+    def ws_do_export(kind):
+        """点"导出炮弹/导出装甲": 进入选择界面勾选要导出的条目(不直接全量导出)。"""
+        try:
+            names = list_export_names(kind)
+        except Exception as ex:
+            ws_set_msg(tr("workshop.err_failed").format(err=str(ex)))
+            return
+        if not names:
+            ws_set_msg(tr("workshop.err_format"))
+            return
+        g["_ws_exp"] = {"kind": kind, "names": names, "sel": set(names),
+                        "scroll": 0, "rows": [], "btns": {}}
+        ws_set_msg("")
+
+    def ws_export_commit():
+        """选择界面点"确认导出": 只导出勾选的条目 → 文件对话框 → 写 .3bms/.3bma。"""
+        ex = g.get("_ws_exp")
+        if ex is None:
+            return
+        kind = ex["kind"]
+        names = [nm for nm in ex["names"] if nm in ex["sel"]]
+        if not names:
+            ws_set_msg(tr("workshop.sel_none_err"))
+            return
+        try:
+            text, n = (build_shells_export_text(names) if kind == "shells"
+                       else build_armors_export_text(names))
+        except Exception as err:
+            ws_set_msg(tr("workshop.err_failed").format(err=str(err)))
+            return
+        ext = export_ext(kind)
+        init_name = ("shells_export." if kind == "shells" else "armors_export.") + ext
+        path = _pick_file_path(True, tr("workshop.export_" + kind), init_name, ext)
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(text)
+        except Exception as err:
+            ws_set_msg(tr("workshop.err_failed").format(err=str(err)))
+            return
+        g["_ws_exp"] = None
+        ws_set_msg(tr("workshop.msg_exported").format(
+            n=n, name=os.path.basename(path)))
+
+    def ws_do_import(kind):
+        path = _pick_file_path(False, tr("workshop.import_" + kind), "",
+                               export_ext(kind))
+        if not path:
+            return
+        ws_finish_import(kind, path)
+
+    def ws_open():
+        """进入创意工坊: 清空上次的提示/弹窗状态。"""
+        g["_ws_msg"] = ""
+        g["_ws_dlg"] = None
+        g["_ws_st"] = None
+        g["_ws_exp"] = None
+        g["_ws_btns"] = []
+        g["_ws_dlg_btns"] = []
+
 
 # ================= 主循环 =================
     while running:
@@ -3853,6 +4513,12 @@ def main():
                 elif mode == "select":
                     if sc == pygame.KSCAN_ESCAPE:
                         mode = "menu"
+                elif mode == "workshop":
+                    if sc == pygame.KSCAN_ESCAPE and g.get("_ws_dlg") is None:
+                        if g.get("_ws_exp") is not None:
+                            g["_ws_exp"] = None      # 先退出导出选择界面
+                        else:
+                            mode = "menu"
                 elif mode == "play":
                     if sc == pygame.KSCAN_R:
                         g["info_open"] = False
@@ -3923,6 +4589,11 @@ def main():
                     _rows = (len(levels) + 3) // 4
                     g["select_scroll"] = max(0, min(g.get("select_scroll", 0) - e.y,
                                                     max(0, _rows - 2)))
+                elif mode == "workshop" and g.get("_ws_exp") is not None \
+                        and g.get("_ws_dlg") is None:
+                    _ex = g["_ws_exp"]
+                    _ex["scroll"] = max(0, min(_ex.get("scroll", 0) - e.y,
+                                               max(0, len(_ex["names"]) - 11)))
                 elif mode == "play" and not g.get("info_open"):
                     _ls = level_shells()
                     if _ls:                        # 空舱不轮换
@@ -3998,6 +4669,12 @@ def main():
                 if back_btn().collidepoint(pos):
                     if mode == "select" or mode == "settings":
                         mode = "menu"
+                    elif mode == "workshop":
+                        if g.get("_ws_dlg") is None:   # 弹窗开着时不退出工坊
+                            if g.get("_ws_exp") is not None:
+                                g["_ws_exp"] = None    # 返回按钮: 先退出导出选择界面
+                            else:
+                                mode = "menu"
                     elif mode == "play":
                         g["info_open"] = False
                         open_select()
@@ -4017,11 +4694,69 @@ def main():
                         if btns[0].collidepoint(pos):
                             open_select()
                         elif btns[1].collidepoint(pos):
+                            ws_open()
+                            mode = "workshop"
+                        elif len(btns) > 2 and btns[2].collidepoint(pos):
                             mode = "edit"
                             ed.setdefault("cur", 0)
-                        elif len(btns) > 2 and btns[2].collidepoint(pos):
+                        elif len(btns) > 3 and btns[3].collidepoint(pos):
                             mode = "settings"
                             g["_set_open"] = None
+                elif mode == "workshop":
+                    if g.get("_ws_dlg") is not None:
+                        # 重复条目弹窗: 只响应弹窗上的两个按钮
+                        _db = g.get("_ws_dlg_btns", [])
+                        if len(_db) >= 2:
+                            if _db[0].collidepoint(pos):
+                                ws_decide(True)
+                            elif _db[1].collidepoint(pos):
+                                ws_decide(False)
+                    elif g.get("_ws_exp") is not None:
+                        # 导出选择界面: 条目行点击=勾选/取消; 按钮=全选/全不选/反选/确认导出/返回
+                        _ex = g["_ws_exp"]
+                        _hit = False
+                        for _ri, _rr in enumerate(_ex.get("rows", [])):
+                            if _rr.collidepoint(pos):
+                                _nm = _ex["names"][_ex.get("scroll", 0) + _ri]
+                                if _nm in _ex["sel"]:
+                                    _ex["sel"].discard(_nm)
+                                else:
+                                    _ex["sel"].add(_nm)
+                                ws_set_msg("")
+                                _hit = True
+                                break
+                        if not _hit:
+                            _eb = _ex.get("btns", {})
+                            _all = set(_ex["names"])
+                            if "all" in _eb and _eb["all"].collidepoint(pos):
+                                _ex["sel"] = set(_all)
+                                ws_set_msg("")
+                            elif "none" in _eb and _eb["none"].collidepoint(pos):
+                                _ex["sel"] = set()
+                                ws_set_msg("")
+                            elif "inv" in _eb and _eb["inv"].collidepoint(pos):
+                                _ex["sel"] = _all - _ex["sel"]
+                                ws_set_msg("")
+                            elif "ok" in _eb and _eb["ok"].collidepoint(pos):
+                                ws_export_commit()
+                            elif "back" in _eb and _eb["back"].collidepoint(pos):
+                                g["_ws_exp"] = None
+                                ws_set_msg("")
+                    else:
+                        _wb = g.get("_ws_btns", [])
+                        if len(_wb) >= 6:
+                            if _wb[0].collidepoint(pos):
+                                ws_do_import("shells")
+                            elif _wb[1].collidepoint(pos):
+                                ws_do_export("shells")
+                            elif _wb[2].collidepoint(pos):
+                                ws_do_import("armors")
+                            elif _wb[3].collidepoint(pos):
+                                ws_do_export("armors")
+                            elif _wb[4].collidepoint(pos):
+                                ws_set_msg(tr("workshop.levels_soon"))
+                            elif _wb[5].collidepoint(pos):
+                                ws_set_msg(tr("workshop.levels_soon"))
                 elif mode == "settings":
                     _dds = g.get("_set_dds", {})
                     _opened = g.get("_set_open")
@@ -4349,12 +5084,15 @@ def main():
 
         if mode == "menu":
             t1 = fit_surf(tr("menu.title"), big, 50, 860, BLACK, True)
-            screen.blit(t1, t1.get_rect(center=(W // 2, 170)))
-            btns = [pygame.Rect(W // 2 - 130, 280, 260, 54),
-                    pygame.Rect(W // 2 - 130, 350, 260, 54),
-                    pygame.Rect(W // 2 - 130, 420, 260, 54)]
-            for r_, _key, col in zip(btns, ("menu.start", "menu.editor", "menu.settings"),
-                                     (YELLOW, (170, 220, 250), (220, 220, 220))):
+            screen.blit(t1, t1.get_rect(center=(W // 2, 165)))
+            btns = [pygame.Rect(W // 2 - 130, 250, 260, 54),
+                    pygame.Rect(W // 2 - 130, 315, 260, 54),
+                    pygame.Rect(W // 2 - 130, 380, 260, 54),
+                    pygame.Rect(W // 2 - 130, 445, 260, 54)]
+            for r_, _key, col in zip(btns, ("menu.start", "menu.workshop",
+                                            "menu.editor", "menu.settings"),
+                                     (YELLOW, (190, 235, 190), (170, 220, 250),
+                                      (220, 220, 220))):
                 pygame.draw.rect(screen, col, r_, border_radius=10)
                 pygame.draw.rect(screen, BLACK, r_, 3, border_radius=10)
                 if _key == "menu.settings":
@@ -4370,6 +5108,128 @@ def main():
                     tt = fit_surf(tr(_key), mid, 22, r_.w - 24, BLACK, True)
                     screen.blit(tt, tt.get_rect(center=r_.center))
             g["_menu_btns"] = btns
+
+        elif mode == "workshop":
+            _ex = g.get("_ws_exp")
+            if _ex is not None and g.get("_ws_dlg") is None:
+                # ---- 导出选择界面: 勾选要导出的条目 ----
+                _names = _ex["names"]
+                _sel = _ex["sel"]
+                _kind = _ex["kind"]
+                _t = fit_surf(tr("workshop.sel_title_" + _kind), big, 30, 820, BLACK, True)
+                screen.blit(_t, _t.get_rect(center=(W // 2, 48)))
+                _ct = fit_surf(tr("workshop.sel_count").format(
+                    n=len(_sel), t=len(_names)), font, 18, 600, (60, 60, 60))
+                screen.blit(_ct, _ct.get_rect(center=(W // 2, 88)))
+                # 顶部三个小按钮: 全选 / 全不选 / 反选
+                _eb = {}
+                for _bi, (_bk, _bkey) in enumerate((("all", "workshop.sel_all"),
+                                                    ("none", "workshop.sel_none"),
+                                                    ("inv", "workshop.sel_invert"))):
+                    _br = pygame.Rect(W // 2 - 235 + _bi * 160, 104, 150, 36)
+                    pygame.draw.rect(screen, (225, 235, 250), _br, border_radius=8)
+                    pygame.draw.rect(screen, BLACK, _br, 2, border_radius=8)
+                    _bt = fit_surf(tr(_bkey), mid, 17, _br.w - 12, BLACK, True)
+                    screen.blit(_bt, _bt.get_rect(center=_br.center))
+                    _eb[_bk] = _br
+                # 条目列表(11 行一屏, 滚轮滚动)
+                _list_r = pygame.Rect(W // 2 - 300, 152, 600, 352)
+                pygame.draw.rect(screen, PANEL, _list_r, border_radius=10)
+                pygame.draw.rect(screen, BLACK, _list_r, 2, border_radius=10)
+                _sc = max(0, min(_ex.get("scroll", 0), max(0, len(_names) - 11)))
+                _ex["scroll"] = _sc
+                _rows = []
+                for _ri in range(min(11, len(_names) - _sc)):
+                    _nm = _names[_sc + _ri]
+                    _on = _nm in _sel
+                    _rr = pygame.Rect(_list_r.x + 8, _list_r.y + 8 + _ri * 30,
+                                      _list_r.w - 28, 28)
+                    pygame.draw.rect(screen, (255, 250, 205) if _on else (250, 250, 250),
+                                     _rr, border_radius=6)
+                    _cb = pygame.Rect(_rr.x + 8, _rr.y + 5, 18, 18)
+                    pygame.draw.rect(screen, YELLOW if _on else (255, 255, 255),
+                                     _cb, border_radius=4)
+                    pygame.draw.rect(screen, BLACK, _cb, 2, border_radius=4)
+                    if _on:
+                        pygame.draw.lines(screen, BLACK, False,
+                                          [(_cb.x + 4, _cb.y + 9), (_cb.x + 8, _cb.y + 13),
+                                           (_cb.x + 14, _cb.y + 5)], 2)
+                    _nt = fit_surf(_nm, font, 18, _rr.w - 50, BLACK)
+                    screen.blit(_nt, _nt.get_rect(midleft=(_rr.x + 34, _rr.centery)))
+                    _rows.append(_rr)
+                _ex["rows"] = _rows
+                # 滚动条
+                if len(_names) > 11:
+                    _tr = pygame.Rect(_list_r.right - 14, _list_r.y + 8, 6, _list_r.h - 16)
+                    pygame.draw.rect(screen, (210, 210, 210), _tr, border_radius=3)
+                    _th_h = max(24, int(_tr.h * 11 / len(_names)))
+                    _th_y = _tr.y + int((_tr.h - _th_h) * _sc / max(1, len(_names) - 11))
+                    pygame.draw.rect(screen, (110, 110, 110),
+                                     pygame.Rect(_tr.x, _th_y, _tr.w, _th_h), border_radius=3)
+                # 底部: 确认导出 / 返回
+                _okr = pygame.Rect(W // 2 - 230, 516, 200, 44)
+                _bkr = pygame.Rect(W // 2 + 30, 516, 160, 44)
+                for _br2, _bk2, _bkey2, _col2 in ((_okr, "ok", "workshop.sel_confirm", YELLOW),
+                                                  (_bkr, "back", "workshop.sel_back", (220, 220, 220))):
+                    pygame.draw.rect(screen, _col2, _br2, border_radius=10)
+                    pygame.draw.rect(screen, BLACK, _br2, 3, border_radius=10)
+                    _bt2 = fit_surf(tr(_bkey2), mid, 20, _br2.w - 16,
+                                    BLACK, True)
+                    screen.blit(_bt2, _bt2.get_rect(center=_br2.center))
+                    _eb[_bk2] = _br2
+                _ex["btns"] = _eb
+                if g.get("_ws_msg"):
+                    _msg = fit_surf(g["_ws_msg"], font, 16, 560, C_RED)
+                    screen.blit(_msg, _msg.get_rect(center=(W // 2, 582)))
+                else:
+                    _hint = fit_surf(tr("workshop.sel_hint"), small, 14, 760, (90, 90, 90))
+                    screen.blit(_hint, _hint.get_rect(center=(W // 2, 582)))
+            else:
+                t1 = fit_surf(tr("workshop.title"), big, 50, 860, BLACK, True)
+                screen.blit(t1, t1.get_rect(center=(W // 2, 80)))
+                # 6个按钮: 2列×3行 (导入炮弹|导出炮弹 / 导入装甲|导出装甲 / 导入关卡|导出关卡)
+                _ws_keys = (("workshop.import_shells", "workshop.export_shells"),
+                            ("workshop.import_armors", "workshop.export_armors"),
+                            ("workshop.import_levels", "workshop.export_levels"))
+                _ws_cols = ((230, 235, 250), (250, 235, 190))
+                _wb = []
+                for _ri, _pair in enumerate(_ws_keys):
+                    for _ci, _key in enumerate(_pair):
+                        _wr = pygame.Rect(W // 2 - 290 + _ci * 300, 150 + _ri * 92, 280, 66)
+                        _wcol = _ws_cols[_ci] if _ri < 2 else (225, 225, 225)
+                        pygame.draw.rect(screen, _wcol, _wr, border_radius=12)
+                        pygame.draw.rect(screen, BLACK, _wr, 3, border_radius=12)
+                        _wt = fit_surf(tr(_key), mid, 22, _wr.w - 24, BLACK, True)
+                        screen.blit(_wt, _wt.get_rect(center=_wr.center))
+                        _wb.append(_wr)
+                g["_ws_btns"] = _wb
+                _hint = fit_surf(tr("workshop.back_hint"), small, 14, 760, (90, 90, 90))
+                screen.blit(_hint, _hint.get_rect(center=(W // 2, 470)))
+                if g.get("_ws_msg"):
+                    _msg = fit_surf(g["_ws_msg"], font, 18, 760, BLACK)
+                    screen.blit(_msg, _msg.get_rect(center=(W // 2, 510)))
+            # 重复条目弹窗(覆盖 / 停止导入这一个)
+            if g.get("_ws_dlg") is not None:
+                _dim = pygame.Surface((W, H), pygame.SRCALPHA)
+                _dim.fill((0, 0, 0, 140))
+                screen.blit(_dim, (0, 0))
+                _pr = pygame.Rect(W // 2 - 250, 190, 500, 220)
+                pygame.draw.rect(screen, PANEL, _pr, border_radius=14)
+                pygame.draw.rect(screen, BLACK, _pr, 3, border_radius=14)
+                _dt = fit_surf(tr("workshop.dlg_title"), mid, 22, _pr.w - 40, C_RED, True)
+                screen.blit(_dt, _dt.get_rect(center=(_pr.centerx, _pr.y + 42)))
+                _dm = fit_surf(tr("workshop.dlg_msg").format(name=g["_ws_dlg"]),
+                               font, 18, _pr.w - 50, BLACK)
+                screen.blit(_dm, _dm.get_rect(center=(_pr.centerx, _pr.y + 100)))
+                _db = [pygame.Rect(_pr.centerx - 210, _pr.y + 145, 190, 50),
+                       pygame.Rect(_pr.centerx + 20, _pr.y + 145, 190, 50)]
+                for _dr, _dk, _dc in zip(_db, ("workshop.dlg_overwrite", "workshop.dlg_skip"),
+                                         (YELLOW, (220, 220, 220))):
+                    pygame.draw.rect(screen, _dc, _dr, border_radius=10)
+                    pygame.draw.rect(screen, BLACK, _dr, 3, border_radius=10)
+                    _dtx = fit_surf(tr(_dk), mid, 20, _dr.w - 16, BLACK, True)
+                    screen.blit(_dtx, _dtx.get_rect(center=_dr.center))
+                g["_ws_dlg_btns"] = _db
 
         elif mode == "settings":
             t1 = fit_surf(tr("settings.title"), big, 50, 860, BLACK, True)
