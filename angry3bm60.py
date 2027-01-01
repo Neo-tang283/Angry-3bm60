@@ -4421,8 +4421,13 @@ def main():
             t1 = fit_surf(tr("select.title"), big, 50, 860, BLACK, True)
             screen.blit(t1, t1.get_rect(center=(W // 2, 80)))
             # 关卡卡牌(用户口径: 只写"1.名字", 不写详情/点击开始; 无新建按钮)。
+            # 标题下方放固定大小的圆角预览框, 实时按关卡几何绘制缩略图。
             # 超过一屏可上下滚动(select_scroll=顶部可见卡号)
-            cols, card_w, card_h = 4, 190, 120
+            # 预览框: 标题下方固定大小圆角框, 内放实时关卡缩略图(顶部裁1/5,
+            # 框高按可见世界 900×(600×4/5) 同比例, 画面铺满不拉伸)
+            _th_w = 190 - 20
+            _th_h = round(_th_w * (H * (1.0 - THUMB_CROP_TOP)) / W)
+            cols, card_w, card_h = 4, 190, 44 + _th_h + 10
             rows = (len(levels) + cols - 1) // cols
             _max_off = max(0, rows - 2)                 # 最多显示2行
             _sel_scroll = min(g.get("select_scroll", 0), _max_off)
@@ -4439,6 +4444,11 @@ def main():
                 tt = fit_surf(f"{i + 1}.{lv.get('name', '?')}", mid, 22,
                               card_w - 24, BLACK, True)
                 screen.blit(tt, (r_.x + 12, r_.y + 12))
+                # 预览框: 标题下方固定大小圆角方形, 内放实时关卡缩略图
+                th_rect = pygame.Rect(r_.x + 10, r_.y + 44, _th_w, _th_h)
+                th = level_thumb(lv, th_rect.w, th_rect.h, 6)
+                screen.blit(th, th_rect.topleft)
+                pygame.draw.rect(screen, BLACK, th_rect, 2, border_radius=6)
                 g["_select_rects"][i] = r_
             if _max_off > 0:                            # 滚动条(右侧细条)
                 _sb = max(20, int(2 * (card_h + 24) * 2 / (rows * (card_h + 24))))
@@ -4875,6 +4885,111 @@ def level_mm2px(level):
     except (TypeError, ValueError):
         v = MM2PX
     return max(MM2PX_MIN, min(MM2PX_MAX, v))
+
+
+_THUMB_CACHE = {}
+THUMB_CROP_TOP = 1.0 / 5.0     # 缩略图顶部裁掉世界高度的 1/5(只留地面+下半空区)
+
+
+def _thumb_sig(level):
+    """缩略图缓存键: 关卡内容签名(内容变了自动重画, 无需手动清缓存)。"""
+    try:
+        return json.dumps(level, sort_keys=True, ensure_ascii=False,
+                          default=str)
+    except Exception:
+        return repr(level)
+
+
+def level_thumb(level, tw, th, radius=6):
+    """关卡缩略图(Surface, 带圆角): 实时按关卡几何绘制, 缓存复用。
+    世界 900×600 等比缩放进 tw×th, 顶部裁掉 THUMB_CROP_TOP(1/5)后余下
+    部分铺满框(地面/空区比例仍与作战画面一致); 画地面、发射架、弹药架、
+    装甲板、BVVD、钉子。只画静态几何, 不跑物理/不缩放贴图(性能可忽略)。"""
+    key = (id(level), tw, th, radius, _thumb_sig(level))
+    surf = _THUMB_CACHE.get(key)
+    if surf is not None:
+        return surf
+    # 清掉同一关卡对象的旧签名缓存(编辑器改关后不堆积)
+    for k in [k for k in _THUMB_CACHE if k[0] == id(level) and k != key]:
+        _THUMB_CACHE.pop(k, None)
+    surf = pygame.Surface((tw, th), pygame.SRCALPHA)
+    surf.fill((0, 0, 0, 0))
+    y0 = H * THUMB_CROP_TOP                       # 可见世界区域: [y0, H)
+    sc = min(tw / float(W), th / float(H - y0))
+    ox = (tw - W * sc) / 2.0
+    oy = (th - (H - y0) * sc) / 2.0
+
+    def P(x, y):
+        return (ox + x * sc, oy + (y - y0) * sc)
+
+    # 天空 + 地面(与作战画面同一比例: GROUND 以下 75px 为地面)
+    surf.fill(SKY)
+    gy = oy + (GROUND - y0) * sc
+    pygame.draw.rect(surf, BROWN,
+                     pygame.Rect(round(ox), round(gy),
+                                 round(W * sc), round(th - gy) + 1))
+    # 只画可见区域(顶部裁掉的世界部分不画出来)
+    surf.set_clip(pygame.Rect(round(ox), round(oy),
+                              round(W * sc), round((H - y0) * sc)))
+    # 发射架(与作战同款两条斜线)
+    for lx0, ly0, lx1, ly1 in (
+            (ANCHOR[0] - 12, GROUND, ANCHOR[0], ANCHOR[1]),
+            (ANCHOR[0] + 12, GROUND, ANCHOR[0], ANCHOR[1])):
+        pygame.draw.line(surf, BLACK, P(lx0, ly0), P(lx1, ly1),
+                         max(1, round(5 * sc)))
+    k_mm = level_mm2px(level)
+    # 弹药架(最底层, 同作战绘制顺序)
+    for rk in level.get("racks", []):
+        w = float(rk.get("size") or 36.0)
+        h = float(rk.get("size_h") or w)
+        x_, y_ = P(rk["cx"] - w / 2, rk["cy"] - h / 2)
+        r_ = pygame.Rect(round(x_), round(y_),
+                         max(2, round(w * sc)), max(2, round(h * sc)))
+        pygame.draw.rect(surf, RACK_BODY, r_)
+        pygame.draw.rect(surf, RACK_EDGE, r_, 1)
+    # 装甲板(颜色=材质色, 厚度=显示厚度×缩放, 缩略图里最小 1px)
+    for p in level.get("plates", []):
+        a = math.radians(p.get("ang", 0))
+        dx, dy = math.cos(a) * p["ln"] / 2, math.sin(a) * p["ln"] / 2
+        cx, cy = p["cx"], p["cy"]
+        nx, ny = -math.sin(a), math.cos(a)
+        # 最小 1px 按缩略图像素算, 再换算回世界坐标(quad 点还要经 P() 乘 sc)
+        w_px = max(1.0, plate_disp_w(p, k_mm) * sc)
+        hw = w_px / sc / 2.0
+        quad = [P(cx - dx + nx * hw, cy - dy + ny * hw),
+                P(cx + dx + nx * hw, cy + dy + ny * hw),
+                P(cx + dx - nx * hw, cy + dy - ny * hw),
+                P(cx - dx - nx * hw, cy - dy - ny * hw)]
+        col = ARMORS.get(p.get("arn", "轧压均质"),
+                         ARMORS["轧压均质"])["color"]
+        pygame.draw.polygon(surf, col, quad)
+        # 细板(<2px)多边形可能整条落在像素中心之间被漏画, 沿中心线补一条 1px 线
+        if w_px < 2.0:
+            x0, y0_ = P(cx - dx, cy - dy)
+            x1, y1_ = P(cx + dx, cy + dy)
+            pygame.draw.line(surf, col, (round(x0), round(y0_)),
+                             (round(x1), round(y1_)), 1)
+    # BVVD(圆; 半径按世界半径×缩放, 最小2px)
+    for q in level.get("pigs", []):
+        qy = q["y"] if q.get("y") is not None else GROUND - q["r"]
+        pygame.draw.circle(surf, (150, 190, 110),
+                           (round(ox + q["x"] * sc), round(oy + (qy - y0) * sc)),
+                           max(2, round(q["r"] * sc)))
+    # 钉子(深色小点)
+    for nl in level.get("nails", []):
+        pygame.draw.circle(surf, (45, 48, 56),
+                           (round(ox + nl["x"] * sc), round(oy + (nl["y"] - y0) * sc)),
+                           max(1, round(3 * sc)))
+    # 圆角裁切(倒角方形)
+    surf.set_clip(None)
+    if radius > 0:
+        mask = pygame.Surface((tw, th), pygame.SRCALPHA)
+        mask.fill((0, 0, 0, 0))
+        pygame.draw.rect(mask, (255, 255, 255, 255),
+                         pygame.Rect(0, 0, tw, th), border_radius=radius)
+        surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    _THUMB_CACHE[key] = surf
+    return surf
 
 
 def plate_disp_w(p, mm2px=None):

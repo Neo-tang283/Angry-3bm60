@@ -373,3 +373,13 @@ font/                  Fonts
 ```
 
 </details>
+
+---
+
+**致谢 / Acknowledgments / Благодарности**
+
+感谢 **chumachechiy zëbr** 帮助俄文部分翻译工作。
+
+Thanks to **chumachechiy zëbr** for helping with the Russian translation.
+
+Спасибо **chumachechiy zëbr** за помощь с переводом на русский язык.
